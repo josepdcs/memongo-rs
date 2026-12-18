@@ -187,4 +187,6 @@ Huge thanks to the authors and contributors of the original [memongo](https://gi
 
 ## License
 
-No license file has been added to this repository yet; choose and add one (the original project is MIT-licensed) before publishing.
+Licensed under the [Apache License, Version 2.0](LICENSE).
+
+This project is a port of MIT-licensed work by Tryvium Travels LTD and Ben Weissmann; their copyright notice and license text are kept in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
