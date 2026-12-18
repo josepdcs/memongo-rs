@@ -108,7 +108,7 @@ let server = memongo::start_with_options(Options {
 
 | Option | Meaning |
 | --- | --- |
-| `mongo_version` | Version to download if neither `download_url` nor `mongod_bin` is set. |
+| `mongo_version` | Version to download if neither `download_url` nor `mongod_bin` is set. Also used to pick the storage engine, so set it even with `mongod_bin`/`download_url`: when empty, the removed `ephemeralForTest` engine is used and mongod 7.0+ fails to start. |
 | `download_url` | Download `mongod` from this URL instead of the auto-detected one. |
 | `mongod_bin` | Use this local binary; nothing is downloaded. |
 | `cache_path` | Where downloaded binaries are cached. |
@@ -141,6 +141,8 @@ let server = memongo::start_with_options(Options {
 ```rust
 let server = memongo::start_with_options(Options {
     mongod_bin: Some("/usr/bin/mongod".into()),
+    // Version of that binary: selects a compatible storage engine (7.0+ needs wiredTiger).
+    mongo_version: "7.0.14".into(),
     ..Default::default()
 })?;
 ```
@@ -159,7 +161,7 @@ All fallible functions return `memongo::Result<T>` with `memongo::Error`, e.g. `
 | `MEMONGO_MONGOD_PORT` | Port to run on (when `Options::port` is `0`). |
 | `XDG_CACHE_HOME` | Fallback cache location (`$XDG_CACHE_HOME/memongo`); otherwise `~/.cache/memongo` (`~/Library/Caches/memongo` on macOS). |
 
-Explicit `Options` fields take precedence over environment variables.
+The `mongod` source is resolved in this order: (1) `Options::mongod_bin`, (2) `MEMONGO_MONGOD_BIN`, (3) `Options::download_url`, (4) `MEMONGO_DOWNLOAD_URL`, (5) a URL derived from `Options::mongo_version`. Note that `MEMONGO_MONGOD_BIN`, when set, wins over an explicit `download_url` or `mongo_version`. Likewise, `Options::port` and `Options::cache_path` take precedence over `MEMONGO_MONGOD_PORT` and `MEMONGO_CACHE_PATH`.
 
 ## Supported platforms and versions
 
