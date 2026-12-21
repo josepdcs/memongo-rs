@@ -37,6 +37,15 @@ pub fn start(version: &str) -> Result<Server> {
     })
 }
 
+// ephemeralForTest was removed in MongoDB 7.0.
+fn wiredtiger_only(version: &str) -> bool {
+    version
+        .split('.')
+        .next()
+        .and_then(|m| m.parse::<u32>().ok())
+        .is_some_and(|m| m >= 7)
+}
+
 /// Like [`start`], but accepts options.
 pub fn start_with_options(mut opts: Options) -> Result<Server> {
     opts.fill_defaults()?;
@@ -59,7 +68,7 @@ pub fn start_with_options(mut opts: Options) -> Result<Server> {
     if opts.should_use_replica {
         engine = "wiredTiger";
         args.extend(["--replSet".into(), "rs0".into()]);
-    } else if opts.mongo_version.starts_with("7.") || opts.mongo_version.starts_with("8.") {
+    } else if wiredtiger_only(&opts.mongo_version) {
         engine = "wiredTiger";
     }
     if engine == "wiredTiger" {
@@ -369,6 +378,14 @@ mod tests {
 
     fn classify(line: &str) -> Option<Startup> {
         StartupPatterns::new().classify(&line.to_lowercase())
+    }
+
+    #[test]
+    fn wiredtiger_for_7_and_newer() {
+        assert!(!wiredtiger_only("6.0.4"));
+        assert!(wiredtiger_only("7.0.14"));
+        assert!(wiredtiger_only("8.2.0"));
+        assert!(wiredtiger_only("10.0.0"));
     }
 
     #[test]

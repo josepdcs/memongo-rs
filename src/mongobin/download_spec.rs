@@ -152,7 +152,10 @@ fn arm64_arch(sys: &SystemInfo, platform: &str, os_name: &str, v: Version) -> Re
         return Ok("arm64".into());
     }
 
-    let aarch64 = (os_name == "ubuntu1804" && version_gte(v, [4, 2, 0]))
+    let aarch64 = (os_name == "ubuntu2404" && version_gte(v, [8, 0, 0]))
+        || (os_name == "amazon2023" && version_gte(v, [7, 0, 0]))
+        || (os_name == "rhel90" && version_gte(v, [7, 0, 0]))
+        || (os_name == "ubuntu1804" && version_gte(v, [4, 2, 0]))
         || (os_name == "ubuntu2004" && version_gte(v, [4, 4, 0]))
         || (os_name == "ubuntu2204" && version_gte(v, [6, 0, 4]))
         || (os_name == "amazon2" && version_gte(v, [4, 2, 13]))
@@ -221,8 +224,11 @@ fn os_name_from_os_release(rel: &HashMap<String, String>, v: Version) -> String 
     match id {
         "ubuntu" => ubuntu(major, v),
         "sles" if major >= 12 => "suse12".into(),
-        "centos" | "rhel" if major >= 8 => "rhel80".into(),
-        "centos" | "rhel" if major == 7 => "rhel70".into(),
+        "centos" | "rhel" | "rocky" | "almalinux" if major >= 9 && version_gte(v, [7, 0, 0]) => {
+            "rhel90".into()
+        }
+        "centos" | "rhel" | "rocky" | "almalinux" if major >= 8 => "rhel80".into(),
+        "centos" | "rhel" | "rocky" | "almalinux" if major == 7 => "rhel70".into(),
         "debian" => debian(major, v),
         "amzn" => amzn(major, v),
         _ => String::new(),
@@ -230,7 +236,9 @@ fn os_name_from_os_release(rel: &HashMap<String, String>, v: Version) -> String 
 }
 
 fn ubuntu(major: u32, v: Version) -> String {
-    let name = if major >= 22 && version_gte(v, [6, 0, 4]) {
+    let name = if major >= 24 && version_gte(v, [8, 0, 0]) {
+        "ubuntu2404"
+    } else if major >= 22 && version_gte(v, [6, 0, 4]) {
         "ubuntu2204"
     } else if major >= 20 && version_gte(v, [4, 4, 0]) {
         "ubuntu2004"
@@ -264,7 +272,9 @@ fn debian(major: u32, v: Version) -> String {
 }
 
 fn amzn(major: u32, v: Version) -> String {
-    if major == 2 && version_gte(v, [4, 0, 0]) {
+    if major >= 2023 && version_gte(v, [7, 0, 0]) {
+        "amazon2023".into()
+    } else if major == 2 && version_gte(v, [4, 0, 0]) {
         "amazon2".into()
     } else {
         // Versions before 2 carry the release date, not a real version number
@@ -395,6 +405,33 @@ mod tests {
         assert!(r("centos", "7", "5.0.0").contains("rhel70"));
         assert!(r("amzn", "2", "5.0.0").contains("amazon2"));
         assert!(r("sles", "12.5", "4.2.0").contains("suse12"));
+    }
+
+    #[test]
+    fn recent_distros_and_versions() {
+        let r = |id: &str, ver: &str, arch: &str, mongo: &str| {
+            url(
+                "linux",
+                arch,
+                Some(&format!("ID={id}\nVERSION_ID=\"{ver}\"\n")),
+                mongo,
+            )
+            .unwrap()
+        };
+        assert!(r("ubuntu", "24.04", "x86_64", "8.0.4").contains("ubuntu2404"));
+        assert!(r("ubuntu", "24.04", "aarch64", "8.2.0").contains("aarch64-ubuntu2404"));
+        // Ubuntu 24.04 builds only exist from 8.0, older mongo uses 22.04
+        assert!(r("ubuntu", "24.04", "x86_64", "7.0.14").contains("ubuntu2204"));
+        assert!(r("rhel", "9.3", "x86_64", "8.0.0").contains("rhel90"));
+        assert!(r("rocky", "9.3", "x86_64", "7.0.0").contains("rhel90"));
+        assert!(r("rhel", "9.3", "x86_64", "6.0.4").contains("rhel80"));
+        assert!(r("amzn", "2023", "x86_64", "8.0.0").contains("amazon2023"));
+        assert!(r("amzn", "2023", "aarch64", "7.0.0").contains("aarch64-amazon2023"));
+        assert!(r("debian", "12", "x86_64", "8.0.0").contains("debian12"));
+        assert_eq!(
+            url("macos", "aarch64", None, "8.2.0").unwrap(),
+            "https://fastdl.mongodb.org/osx/mongodb-macos-arm64-8.2.0.tgz"
+        );
     }
 
     #[test]
