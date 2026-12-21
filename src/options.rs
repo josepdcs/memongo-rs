@@ -173,7 +173,10 @@ mod tests {
         };
         let auto_port = o.fill_defaults().unwrap();
         assert_ne!(o.port, 0);
-        assert_eq!(auto_port, std::env::var_os("MEMONGO_MONGOD_PORT").is_none());
+        assert_eq!(
+            auto_port,
+            env("MEMONGO_MONGOD_PORT").is_none_or(|p| p.parse::<u16>() == Ok(0))
+        );
         assert_eq!(o.startup_timeout, Duration::from_secs(10));
         assert_eq!(o.download_timeout, Duration::from_secs(600));
     }
