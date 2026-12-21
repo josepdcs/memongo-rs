@@ -5,7 +5,7 @@ use mongodb::bson::doc;
 use mongodb::sync::Client;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let server = memongo::start("7.0.14")?;
+    let server = memongo::start("8.0.4")?;
     let client = Client::with_uri_str(server.uri())?;
 
     let coll = client

@@ -2,8 +2,15 @@
 name = "memongo"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.94"
+description = "Spin up a real, ephemeral MongoDB server for tests: downloads, caches, starts and cleans up mongod automatically"
 license = "Apache-2.0"
 repository = "https://github.com/josepdcs/memongo-rs"
+documentation = "https://docs.rs/memongo"
+readme = "README.md"
+keywords = ["mongodb", "testing", "mongod", "test", "database"]
+categories = ["development-tools::testing", "database"]
+include = ["src/**/*.rs", "examples/**/*.rs", "tests/**/*.rs", "Cargo.toml", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "CHANGELOG.md"]
 
 [dependencies]
 flate2 = "1.1.11"
@@ -17,3 +24,6 @@ tar = "0.4.47"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 url = "2.5.9"
+
+[dev-dependencies]
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread"] }

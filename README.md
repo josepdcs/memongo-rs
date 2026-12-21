@@ -1,6 +1,9 @@
 # memongo (Rust)
 
 [![CI](https://github.com/josepdcs/memongo-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/josepdcs/memongo-rs/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/memongo.svg)](https://crates.io/crates/memongo)
+[![docs.rs](https://docs.rs/memongo/badge.svg)](https://docs.rs/memongo)
+[![MSRV](https://img.shields.io/badge/MSRV-1.94-blue.svg)](Cargo.toml)
 
 Spin up a **real, ephemeral MongoDB server** for your tests, straight from Rust.
 
@@ -11,22 +14,20 @@ This crate is a Rust port of [tryvium-travels/memongo](https://github.com/tryviu
 ## Why use it?
 
 - **Real MongoDB, not a mock.** Your tests exercise the actual server behaviour: queries, indexes, aggregations, transactions (with a replica set), authentication.
-- **Zero setup.** The right `mongod` build for your OS/arch/distro is downloaded on first use and reused afterwards.
+- **Zero setup.** The right `mongod` build for your OS/arch/distro is downloaded on first use, verified against MongoDB's SHA-256 checksum and reused afterwards. Parallel tests share a single download.
 - **Isolated and clean.** Random free port, temporary data directory, automatic cleanup on drop — even if the test process is killed, a watcher process kills `mongod`.
 - **Fast.** Uses the in-memory `ephemeralForTest` engine on MongoDB < 7.0 (and `wiredTiger` on 7.0+ or replica sets).
 - **Works in CI.** Cache the download directory or point it at a pre-installed binary.
 
 ## Installation
 
-The crate is not published to crates.io yet. Use it from Git:
-
 ```toml
 [dev-dependencies]
-memongo = { git = "https://github.com/josepdcs/memongo-rs" }
+memongo = "0.1"
 mongodb = { version = "3", features = ["sync"] }
 ```
 
-(Once published: `memongo = "0.1"`.) The API is **synchronous**; the Rust edition is 2024, so a recent stable toolchain is required.
+The API is **synchronous**, but it can be called from async tests too (e.g. `#[tokio::test]`): the blocking work runs on a dedicated thread. The minimum supported Rust version is **1.94**.
 
 ## Quick start
 
@@ -36,7 +37,7 @@ use mongodb::{bson::doc, sync::Client};
 #[test]
 fn inserts_and_reads_a_document() -> Result<(), Box<dyn std::error::Error>> {
     // Downloads mongod on first run, then starts it on a free port.
-    let server = memongo::start("7.0.14")?;
+    let server = memongo::start("8.0.4")?;
 
     let client = Client::with_uri_str(server.uri())?;
     let coll = client
@@ -74,6 +75,8 @@ The returned `Server` exposes:
 | `port()` | The port mongod listens on. |
 | `uri()` | `mongodb://localhost:PORT` |
 | `uri_with_random_db()` | `mongodb://localhost:PORT/<random name>` — handy to isolate each test in its own database on a shared server. |
+| `replica_set()` | `Some("rs0")` when started with `should_use_replica`. |
+| `pid()` | Process id of `mongod` (`None` once stopped). |
 | `stop()` | Stops mongod and removes its data now. Safe to call repeatedly; also called on drop. |
 
 ### Isolating tests
@@ -108,12 +111,12 @@ let server = memongo::start_with_options(Options {
 
 | Option | Meaning |
 | --- | --- |
-| `mongo_version` | Version to download if neither `download_url` nor `mongod_bin` is set. Also used to pick the storage engine, so set it even with `mongod_bin`/`download_url`: when empty, the removed `ephemeralForTest` engine is used and mongod 7.0+ fails to start. |
+| `mongo_version` | Version to download if neither `download_url` nor `mongod_bin` is set. Also used to pick the storage engine; when empty it is detected by running `mongod --version`. |
 | `download_url` | Download `mongod` from this URL instead of the auto-detected one. |
 | `mongod_bin` | Use this local binary; nothing is downloaded. |
 | `cache_path` | Where downloaded binaries are cached. |
-| `should_use_replica` | Run as a single-node replica set (`rs0`). |
-| `port` | Port to listen on; `0` picks a free one. |
+| `should_use_replica` | Run as a single-node replica set (`rs0`); startup waits until it is a writable primary. Needed for transactions and change streams. |
+| `port` | Port to listen on; `0` picks a free one (retried if another process grabs it first). |
 | `auth` | Start with `--auth` (a keyfile is generated automatically when combined with a replica set). |
 | `logger` / `log_level` | Custom [`Logger`] sink and verbosity (`Debug`, `Info`, `Warn`, `Silent`). |
 | `startup_timeout` | How long to wait for mongod to become ready (download time excluded). Default 10 s. |
@@ -136,12 +139,24 @@ let server = memongo::start_with_options(Options {
 })?;
 ```
 
+### Async tests
+
+```rust
+#[tokio::test]
+async fn works_in_async_tests() -> Result<(), Box<dyn std::error::Error>> {
+    let server = memongo::start("8.0.4")?;
+    let client = mongodb::Client::with_uri_str(server.uri()).await?;
+    // ...
+    Ok(())
+}
+```
+
 ### Using a pre-installed or pre-downloaded mongod
 
 ```rust
 let server = memongo::start_with_options(Options {
     mongod_bin: Some("/usr/bin/mongod".into()),
-    // Version of that binary: selects a compatible storage engine (7.0+ needs wiredTiger).
+    // Optional: detected with `mongod --version` when empty.
     mongo_version: "7.0.14".into(),
     ..Default::default()
 })?;
@@ -149,7 +164,7 @@ let server = memongo::start_with_options(Options {
 
 ### Error handling
 
-All fallible functions return `memongo::Result<T>` with `memongo::Error`, e.g. `MissingVersion`, `UnsupportedSystem`, `UnsupportedMongoVersion`, `Download`, `Startup`, `StartupTimeout`, `Replica` and `Io`.
+All fallible functions return `memongo::Result<T>` with `memongo::Error`, e.g. `MissingVersion`, `UnsupportedSystem`, `UnsupportedMongoVersion`, `Download`, `Startup`, `StartupTimeout`, `Replica` and `Io`. `Startup` errors include mongod's last output lines. The enum is `#[non_exhaustive]`.
 
 ## Environment variables
 
@@ -165,15 +180,52 @@ The `mongod` source is resolved in this order: (1) `Options::mongod_bin`, (2) `M
 
 ## Supported platforms and versions
 
-- **MongoDB:** 3.2 and newer, including the 8.x series.
-- **OS:** Linux (Ubuntu incl. 24.04, Debian, RHEL/CentOS/Rocky/AlmaLinux incl. 9, Amazon Linux incl. 2023, SUSE) and macOS (Intel and Apple Silicon from 6.0).
+- **MongoDB:** 3.2 and newer, including 8.0, 8.2, 8.3 and 9.0.
+- **OS:** Linux (Ubuntu up to 26.04, Debian up to 13, RHEL/CentOS/Rocky/AlmaLinux/Oracle Linux up to 10, Amazon Linux up to 2023, SLES/openSUSE Leap up to 16) and macOS (Intel and Apple Silicon from 6.0).
+- For each distro release the newest compatible MongoDB build is chosen (e.g. MongoDB 7.0 on Ubuntu 24.04 uses the 22.04 build). Combinations MongoDB no longer ships (e.g. 9.0 on Ubuntu 20.04) fail with `UnsupportedSystem`. Derivatives such as Linux Mint, Pop!_OS, KDE neon or LMDE are mapped to their upstream release through `ID_LIKE`/`UBUNTU_CODENAME`/`DEBIAN_CODENAME`.
 - **Architectures:** x86_64 and aarch64/arm64 (where MongoDB ships builds).
 - The right download is chosen automatically from `/etc/os-release`; for unsupported distros pass `download_url` or `mongod_bin`.
 - Unix only (the cleanup watcher relies on Unix process semantics).
 
+### Version matrix
+
+MongoDB versions that can be downloaded automatically on each system. On a
+given release, the newest compatible build is used, falling back to older
+builds of the same distro for older MongoDB versions.
+
+| System | MongoDB (x86_64) | MongoDB (aarch64) |
+| --- | --- | --- |
+| Ubuntu 26.04 | 9.0.4+ (older: 24.04 build) | 9.0.4+ (older: 24.04 build) |
+| Ubuntu 24.04 | 8.0+ (older: 22.04 build) | 8.0+ (older: 22.04 build) |
+| Ubuntu 22.04 | 6.0.4+ | 6.0.4+ |
+| Ubuntu 20.04 | 4.4 – 8.3 | 4.4 – 8.3 |
+| Ubuntu 18.04 | 4.0.1 – 6.x | 4.2 – 6.x |
+| Ubuntu 16.04 | 3.2.7 – 4.4 | 3.4 – 4.0.26 |
+| Debian 13 | 9.0.2+ (older: Debian 12 build) | — |
+| Debian 12 | 7.0.3+ | — |
+| Debian 11 | 5.0.8 – 7.x | — |
+| Debian 10 | 4.2.1 – 6.x | — |
+| Debian 9 | 3.6.5 – 5.x | — |
+| RHEL 10 and clones | 9.0+, 8.3.7+, 8.0.28+, 7.0.41+ (others: RHEL 9 builds) | same as x86_64 |
+| RHEL 9.3+ and clones | 8.0+ | 8.0+ |
+| RHEL 9.0 – 9.2 and clones | 6.0.3 – 7.x, 8.0+ (RHEL 8 build) | 6.0.7 – 7.x, 8.0+ |
+| RHEL 8 and clones | 4.0.14+ | 4.4.4+ |
+| RHEL 7 and clones | 3.2 – 7.x | — |
+| Amazon Linux 2023 | 7.0+ | 7.0+ |
+| Amazon Linux 2 | 4.0 – 8.x | 4.2.13 – 8.x |
+| SLES / openSUSE Leap 16 | 9.0.2+ (older: SUSE 15 build) | — |
+| SLES / openSUSE Leap 15 | 4.2.1+ | — |
+| SLES 12 | 3.2 – 7.x | — |
+| macOS | 3.2+ | 6.0+ (Apple Silicon) |
+| Other Linux distros | 3.2 – 4.1 (generic tarball) | — |
+
+"RHEL clones" are CentOS, Rocky Linux, AlmaLinux and Oracle Linux, or any
+distro whose `ID_LIKE` contains `rhel`/`centos`. For anything not listed, use
+`download_url` or `mongod_bin`.
+
 ## Using it in CI
 
-Downloads are cached in `MEMONGO_CACHE_PATH`; persist that directory between runs to avoid re-downloading. This repository's own [workflow](.github/workflows/ci.yml) runs unit tests, integration tests and then the examples against a real downloaded `mongod`.
+Downloads are cached in `MEMONGO_CACHE_PATH`; persist that directory between runs (e.g. with `actions/cache`) to avoid re-downloading. This repository's own [workflow](.github/workflows/ci.yml) runs unit tests, integration tests and then the examples against a real downloaded `mongod`.
 
 ## Development
 

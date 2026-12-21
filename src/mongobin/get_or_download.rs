@@ -1,11 +1,13 @@
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
 use flate2::read::GzDecoder;
 use regex::Regex;
 use sha2::{Digest, Sha256};
-use std::time::Instant;
+use tempfile::NamedTempFile;
 
 use crate::error::{Error, Result};
 use crate::logger::Logger;
@@ -13,6 +15,11 @@ use crate::logger::Logger;
 /// Returns the path to the mongod binary from the tarball at `url`. If the URL
 /// has not been downloaded yet it is downloaded and saved to the cache;
 /// otherwise the cached path is returned.
+///
+/// Concurrent callers (threads or processes) sharing a cache directory are
+/// serialized with a lock file, so the tarball is downloaded only once. When
+/// MongoDB publishes a `<url>.sha256` checksum, the tarball is verified
+/// against it.
 pub fn get_or_download_mongod(url: &str, cache_path: &Path, logger: &Logger) -> Result<PathBuf> {
     let dir_path = cache_path.join(directory_name_for_url(url)?);
     let mongod_path = dir_path.join("mongod");
@@ -25,23 +32,67 @@ pub fn get_or_download_mongod(url: &str, cache_path: &Path, logger: &Logger) -> 
         return Ok(mongod_path);
     }
 
+    fs::create_dir_all(&dir_path).map_err(|e| {
+        Error::Download(format!(
+            "error creating directory {}: {e}",
+            dir_path.display()
+        ))
+    })?;
+    let lock = File::create(dir_path.join(".lock"))
+        .and_then(|f| f.lock().map(|_| f))
+        .map_err(|e| Error::Download(format!("error locking cache directory: {e}")))?;
+
+    // Another process may have finished the download while we waited.
+    if mongod_path.exists() {
+        logger.debug(format!(
+            "mongod from {url} was downloaded concurrently to {}",
+            mongod_path.display()
+        ));
+        return Ok(mongod_path);
+    }
+
     logger.info(format!(
         "mongod from {url} does not exist in cache, downloading to {}",
         mongod_path.display()
     ));
     let start = Instant::now();
 
-    let resp = reqwest::blocking::get(url)
+    let client = http_client()?;
+    let expected_sha256 = fetch_sha256(&client, url, logger);
+
+    let resp = client
+        .get(url)
+        .send()
         .map_err(|e| Error::Download(format!("error getting tarball from {url}: {e}")))?;
     if !resp.status().is_success() {
         return Err(Error::Download(format!(
-            "HTTP request failed with status code {}",
+            "HTTP request for {url} failed with status code {}",
             resp.status().as_u16()
         )));
     }
 
-    // Stream straight from the response through gunzip and untar
-    extract_mongod(GzDecoder::new(resp), &dir_path, url, logger)?;
+    // Stream straight from the response through gunzip and untar, hashing
+    // the compressed bytes on the way.
+    let mut hashing = HashingReader::new(resp);
+    let tmp = extract_mongod(GzDecoder::new(&mut hashing), &dir_path, url)?;
+
+    if let Some(expected) = expected_sha256 {
+        // Hash the rest of the tarball before trusting the binary.
+        io::copy(&mut hashing, &mut io::sink())
+            .map_err(|e| Error::Download(format!("error reading tarball from {url}: {e}")))?;
+        let actual = hex::encode(hashing.hasher.finalize());
+        if !actual.eq_ignore_ascii_case(&expected) {
+            return Err(Error::Download(format!(
+                "sha256 mismatch for {url}: expected {expected}, got {actual}"
+            )));
+        }
+        logger.debug(format!("verified sha256 of {url}"));
+    }
+
+    logger.debug(format!("Saving mongod to {}", mongod_path.display()));
+    tmp.persist(&mongod_path)
+        .map_err(|e| Error::Download(format!("error saving mongod: {}", e.error)))?;
+    drop(lock);
 
     logger.info(format!(
         "finished downloading mongod to {} in {:?}",
@@ -51,14 +102,70 @@ pub fn get_or_download_mongod(url: &str, cache_path: &Path, logger: &Logger) -> 
     Ok(mongod_path)
 }
 
-/// Finds `bin/mongod` in a decompressed tar stream and saves it as
-/// `<dir_path>/mongod`.
+fn http_client() -> Result<reqwest::blocking::Client> {
+    // The blocking client times out whole requests after 30s by default,
+    // which is too short for a ~100 MB tarball on a slow connection.
+    reqwest::blocking::Client::builder()
+        .timeout(None)
+        .connect_timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| Error::Download(format!("error building HTTP client: {e}")))
+}
+
+/// Fetches the checksum MongoDB publishes next to each tarball. Returns
+/// `None` if it is not available (e.g. a custom download URL).
+fn fetch_sha256(client: &reqwest::blocking::Client, url: &str, logger: &Logger) -> Option<String> {
+    let sha_url = format!("{url}.sha256");
+    let body = client
+        .get(&sha_url)
+        .send()
+        .ok()
+        .filter(|r| r.status().is_success())
+        .and_then(|r| r.text().ok());
+    let hash = body.as_deref().and_then(parse_sha256_file);
+    if hash.is_none() {
+        logger.debug(format!(
+            "no checksum available at {sha_url}; skipping verification"
+        ));
+    }
+    hash
+}
+
+/// Parses `sha256sum` output: `<64 hex chars>  <file name>`.
+fn parse_sha256_file(body: &str) -> Option<String> {
+    let hash = body.split_whitespace().next()?;
+    (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then(|| hash.to_string())
+}
+
+struct HashingReader<R> {
+    inner: R,
+    hasher: Sha256,
+}
+
+impl<R> HashingReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+        }
+    }
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+/// Finds `bin/mongod` in a decompressed tar stream and writes it to an
+/// executable temp file in `dir_path`, to be persisted by the caller.
 pub(crate) fn extract_mongod(
     tar_stream: impl Read,
     dir_path: &Path,
     url: &str,
-    logger: &Logger,
-) -> Result<()> {
+) -> Result<NamedTempFile> {
     let mut archive = tar::Archive::new(tar_stream);
     let entries = archive
         .entries()
@@ -67,12 +174,13 @@ pub(crate) fn extract_mongod(
     for entry in entries {
         let mut entry =
             entry.map_err(|e| Error::Download(format!("error reading from tar: {e}")))?;
-        let is_mongod = entry
-            .path()
-            .map(|p| p.to_string_lossy().ends_with("bin/mongod"))
-            .unwrap_or(false);
+        let is_mongod = entry.header().entry_type().is_file()
+            && entry.path().is_ok_and(|p| {
+                p.file_name() == Some("mongod".as_ref())
+                    && p.parent().and_then(Path::file_name) == Some("bin".as_ref())
+            });
         if is_mongod {
-            return save_file(&dir_path.join("mongod"), &mut entry, logger);
+            return write_executable(dir_path, &mut entry);
         }
     }
     Err(Error::Download(format!(
@@ -80,16 +188,13 @@ pub(crate) fn extract_mongod(
     )))
 }
 
-fn save_file(mongod_path: &Path, reader: &mut impl Read, logger: &Logger) -> Result<()> {
-    let dir = mongod_path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(dir).map_err(|e| {
-        Error::Download(format!("error creating directory {}: {e}", dir.display()))
-    })?;
+fn write_executable(dir: &Path, reader: &mut impl Read) -> Result<NamedTempFile> {
+    fs::create_dir_all(dir)
+        .map_err(|e| Error::Download(format!("error creating directory {}: {e}", dir.display())))?;
 
-    // Write to a temp file in the destination directory, then rename, so
-    // parallel downloaders get atomic behavior (and rename never crosses
-    // filesystems).
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)
+    // A temp file in the destination directory is later renamed into place,
+    // which is atomic and never crosses filesystems.
+    let mut tmp = NamedTempFile::new_in(dir)
         .map_err(|e| Error::Download(format!("error creating temp file for mongod: {e}")))?;
     io::copy(reader, &mut tmp).map_err(|e| {
         Error::Download(format!(
@@ -104,15 +209,11 @@ fn save_file(mongod_path: &Path, reader: &mut impl Read, logger: &Logger) -> Res
         fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).map_err(|e| {
             Error::Download(format!(
                 "error chmod-ing mongodb binary at {}: {e}",
-                mongod_path.display()
+                tmp.path().display()
             ))
         })?;
     }
-
-    logger.debug(format!("Saving mongod to {}", mongod_path.display()));
-    tmp.persist(mongod_path)
-        .map_err(|e| Error::Download(format!("error saving mongod: {}", e.error)))?;
-    Ok(())
+    Ok(tmp)
 }
 
 /// Names the cache directory `<basename>_<hash>`: the sanitized last path
@@ -120,8 +221,8 @@ fn save_file(mongod_path: &Path, reader: &mut impl Read, logger: &Logger) -> Res
 /// that different URLs never share a directory.
 pub fn directory_name_for_url(url_str: &str) -> Result<String> {
     let hash = hex::encode(Sha256::digest(url_str.as_bytes()));
-    let parsed =
-        url::Url::parse(url_str).map_err(|e| Error::Download(format!("could not parse url: {e}")))?;
+    let parsed = url::Url::parse(url_str)
+        .map_err(|e| Error::Download(format!("could not parse url: {e}")))?;
     let base = parsed
         .path()
         .trim_end_matches('/')
@@ -133,17 +234,16 @@ pub fn directory_name_for_url(url_str: &str) -> Result<String> {
 }
 
 fn sanitize_filename(s: &str) -> String {
-    Regex::new("[^a-zA-Z0-9_-]")
-        .expect("valid regex")
-        .replace_all(s, "_")
-        .into_owned()
+    static UNSAFE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new("[^a-zA-Z0-9_-]").expect("valid regex"));
+    UNSAFE.replace_all(s, "_").into_owned()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::logger::LogLevel;
-    use flate2::{write::GzEncoder, Compression};
+    use flate2::{Compression, write::GzEncoder};
 
     #[test]
     fn directory_name_is_stable_and_sanitized() {
@@ -178,24 +278,53 @@ mod tests {
             ("mongodb-x/bin/mongod", b"binary"),
         ]);
         let dir = tempfile::tempdir().unwrap();
-        let logger = Logger::new(LogLevel::Silent);
-        extract_mongod(GzDecoder::new(&data[..]), dir.path(), "u", &logger).unwrap();
-
         let out = dir.path().join("mongod");
+        extract_mongod(GzDecoder::new(&data[..]), dir.path(), "u")
+            .unwrap()
+            .persist(&out)
+            .unwrap();
+
         assert_eq!(fs::read(&out).unwrap(), b"binary");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o755);
+            assert_eq!(
+                fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
         }
     }
 
     #[test]
     fn errors_when_mongod_missing() {
-        let data = tgz(&[("mongodb-x/README", b"hi")]);
+        let data = tgz(&[
+            ("mongodb-x/README", b"hi"),
+            ("mongodb-x/xbin/mongod", b"nope"),
+            ("mongodb-x/bin/mongod.sig", b"nope"),
+        ]);
         let dir = tempfile::tempdir().unwrap();
-        let logger = Logger::new(LogLevel::Silent);
-        assert!(extract_mongod(GzDecoder::new(&data[..]), dir.path(), "u", &logger).is_err());
+        assert!(extract_mongod(GzDecoder::new(&data[..]), dir.path(), "u").is_err());
+    }
+
+    #[test]
+    fn parses_sha256_files() {
+        let h = "b4cf8caae108785135ecc8b86ad8ed6df5d6efb84b9b95a50ecba2fc246ce084";
+        assert_eq!(
+            parse_sha256_file(&format!("{h}  mongodb-linux.tgz\n")).as_deref(),
+            Some(h)
+        );
+        assert_eq!(parse_sha256_file("<html>not found</html>"), None);
+        assert_eq!(parse_sha256_file(""), None);
+    }
+
+    #[test]
+    fn hashing_reader_hashes_everything_read() {
+        let mut r = HashingReader::new(&b"hello"[..]);
+        io::copy(&mut r, &mut io::sink()).unwrap();
+        assert_eq!(
+            hex::encode(r.hasher.finalize()),
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
     }
 
     #[test]

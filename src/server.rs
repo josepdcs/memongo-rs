@@ -1,12 +1,14 @@
+use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::LazyLock;
 use std::sync::mpsc::{self, Sender};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use mongodb::bson::{doc, Bson};
+use mongodb::bson::doc;
 use regex::Regex;
 
 use crate::error::{Error, Result};
@@ -15,7 +17,9 @@ use crate::monitor;
 use crate::options::Options;
 use crate::random::random_database;
 
-const MONGO_CONNECTION_TEMPLATE: &str = "mongodb://localhost:{}/?directConnection=true";
+const REPLICA_SET_NAME: &str = "rs0";
+const PORT_ATTEMPTS: usize = 3;
+const STARTUP_OUTPUT_LINES: usize = 20;
 
 /// A running MongoDB server. The server is stopped and its data removed when
 /// the value is dropped, or earlier by calling [`Server::stop`].
@@ -27,9 +31,13 @@ pub struct Server {
     keyfile: Option<PathBuf>,
     logger: Logger,
     port: u16,
+    replica_set: Option<String>,
 }
 
-/// Runs a MongoDB server of the given version with default options.
+/// Runs a MongoDB server of the given version (e.g. `"8.0.4"`) with default
+/// options.
+///
+/// The `mongod` binary is downloaded and cached on first use.
 pub fn start(version: &str) -> Result<Server> {
     start_with_options(Options {
         mongo_version: version.to_string(),
@@ -43,11 +51,25 @@ fn wiredtiger_only(version: &str) -> bool {
         .split('.')
         .next()
         .and_then(|m| m.parse::<u32>().ok())
-        .is_some_and(|m| m >= 7)
+        .is_none_or(|m| m >= 7)
 }
 
 /// Like [`start`], but accepts options.
-pub fn start_with_options(mut opts: Options) -> Result<Server> {
+///
+/// This call blocks while downloading and starting mongod. It may be called
+/// from inside an async runtime (e.g. a `#[tokio::test]`): the blocking work
+/// runs on a dedicated thread.
+pub fn start_with_options(opts: Options) -> Result<Server> {
+    // The download and the replica set setup use blocking clients that would
+    // panic if run on a thread driving an async runtime.
+    match thread::spawn(move || start_blocking(opts)).join() {
+        Ok(r) => r,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+fn start_blocking(mut opts: Options) -> Result<Server> {
+    let auto_port = opts.port == 0 && std::env::var_os("MEMONGO_MONGOD_PORT").is_none();
     opts.fill_defaults()?;
     let logger = opts.get_logger();
     logger.info(format!("Starting MongoDB with options {opts:?}"));
@@ -55,8 +77,76 @@ pub fn start_with_options(mut opts: Options) -> Result<Server> {
     let bin_path = opts.get_or_download_bin_path()?;
     logger.debug(format!("Using binary {}", bin_path.display()));
 
+    if opts.mongo_version.is_empty() {
+        match detect_version(&bin_path) {
+            Some(v) => {
+                logger.debug(format!("Detected mongod version {v}"));
+                opts.mongo_version = v;
+            }
+            None => logger.warn(format!(
+                "could not detect the version of {}; assuming MongoDB 7.0+",
+                bin_path.display()
+            )),
+        }
+    }
+
+    let mut attempt = 1;
+    loop {
+        match launch(&opts, &bin_path, &logger) {
+            Err(Error::Startup(msg))
+                if auto_port && is_addr_in_use(&msg) && attempt < PORT_ATTEMPTS =>
+            {
+                attempt += 1;
+                opts.port = crate::options::get_free_port().map_err(Error::FreePort)?;
+                logger.warn(format!(
+                    "port was taken before mongod could bind it; retrying on port {}",
+                    opts.port
+                ));
+            }
+            r => return r,
+        }
+    }
+}
+
+/// Runs `mongod --version` and extracts `x.y.z` from `db version vx.y.z`.
+fn detect_version(bin: &Path) -> Option<String> {
+    let mut child = Command::new(bin)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().ok()?.is_none() {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let mut out = String::new();
+    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    parse_version_output(&out)
+}
+
+fn parse_version_output(out: &str) -> Option<String> {
+    static VERSION: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"db version v(\d+\.\d+\.\d+)").expect("valid regex"));
+    VERSION.captures(out).map(|c| c[1].to_string())
+}
+
+fn is_addr_in_use(msg: &str) -> bool {
+    msg.starts_with(ADDR_IN_USE)
+}
+
+fn launch(opts: &Options, bin_path: &Path, logger: &Logger) -> Result<Server> {
     // Even the ephemeralForTest engine needs a dbpath.
-    let db_dir = tempfile::Builder::new().tempdir()?.keep();
+    let db_dir = tempfile::Builder::new()
+        .prefix("memongo-")
+        .tempdir()?
+        .keep();
 
     let mut engine = "ephemeralForTest";
     let mut args: Vec<String> = vec![
@@ -67,7 +157,7 @@ pub fn start_with_options(mut opts: Options) -> Result<Server> {
     ];
     if opts.should_use_replica {
         engine = "wiredTiger";
-        args.extend(["--replSet".into(), "rs0".into()]);
+        args.extend(["--replSet".into(), REPLICA_SET_NAME.into()]);
     } else if wiredtiger_only(&opts.mongo_version) {
         engine = "wiredTiger";
     }
@@ -93,35 +183,27 @@ pub fn start_with_options(mut opts: Options) -> Result<Server> {
     }
     args.extend(["--storageEngine".into(), engine.into()]);
 
-    let cleanup = |child: Option<&mut Child>| {
-        if let Some(c) = child {
-            if let Err(e) = c.kill() {
-                logger.warn(format!("error stopping mongo process: {e}"));
-            }
-            let _ = c.wait();
-        }
-        if let Err(e) = fs::remove_dir_all(&db_dir) {
-            logger.warn(format!("error removing data directory: {e}"));
-        }
-        if let Some(k) = &keyfile {
-            let _ = fs::remove_file(k);
-        }
-    };
-
-    logger.debug("Starting mongod");
-    let mut child = match Command::new(&bin_path)
+    logger.debug(format!("Starting mongod with args {args:?}"));
+    let child = Command::new(bin_path)
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            cleanup(None);
-            return Err(e.into());
-        }
+        .spawn();
+
+    // From here on, dropping `server` stops mongod and removes its files.
+    let mut server = Server {
+        child: None,
+        watcher: None,
+        db_dir: Some(db_dir),
+        keyfile,
+        logger: logger.clone(),
+        port: opts.port,
+        replica_set: None,
     };
+    let child = server.child.insert(
+        child.map_err(|e| Error::Startup(format!("error running {}: {e}", bin_path.display())))?,
+    );
 
     let (tx, rx) = mpsc::channel();
     spawn_stdout_handler(child.stdout.take().expect("piped"), logger.clone(), tx);
@@ -131,33 +213,15 @@ pub fn start_with_options(mut opts: Options) -> Result<Server> {
 
     // The watcher kills mongod if this process dies, so it isn't reparented
     // under init.
-    let watcher = match monitor::run_monitor(std::process::id(), child.id()) {
-        Ok(w) => w,
-        Err(e) => {
-            cleanup(Some(&mut child));
-            return Err(e);
-        }
-    };
+    server.watcher = Some(monitor::run_monitor(std::process::id(), child.id())?);
 
     logger.debug("Started watcher; waiting for mongod to report port number");
     let startup = Instant::now();
 
-    let port = match rx.recv_timeout(opts.startup_timeout) {
+    server.port = match rx.recv_timeout(opts.startup_timeout) {
         Ok(Startup::Port(p)) => p,
-        Ok(Startup::Failed(msg)) => {
-            let mut w = watcher;
-            let _ = w.kill();
-            let _ = w.wait();
-            cleanup(Some(&mut child));
-            return Err(Error::Startup(msg));
-        }
-        Err(_) => {
-            let mut w = watcher;
-            let _ = w.kill();
-            let _ = w.wait();
-            cleanup(Some(&mut child));
-            return Err(Error::StartupTimeout);
-        }
+        Ok(Startup::Failed(msg)) => return Err(Error::Startup(msg)),
+        Err(_) => return Err(Error::StartupTimeout),
     };
 
     logger.debug(format!(
@@ -165,25 +229,16 @@ pub fn start_with_options(mut opts: Options) -> Result<Server> {
         startup.elapsed()
     ));
 
-    let mut server = Server {
-        child: Some(child),
-        watcher: Some(watcher),
-        db_dir: Some(db_dir),
-        keyfile,
-        logger: logger.clone(),
-        port,
-    };
-
     if opts.should_use_replica {
-        // On failure `server` is dropped, which stops mongod and cleans up.
-        init_replica_set(opts.port, &logger)?;
+        let deadline = Instant::now() + opts.startup_timeout;
+        init_replica_set(server.port, deadline, logger)?;
+        server.replica_set = Some(REPLICA_SET_NAME.into());
         logger.debug("Started mongo replica");
     }
-    server.logger = logger;
     Ok(server)
 }
 
-fn write_keyfile(path: &std::path::Path) -> std::io::Result<()> {
+fn write_keyfile(path: &Path) -> std::io::Result<()> {
     fs::write(path, b"insecurekeyfile")?;
     #[cfg(unix)]
     {
@@ -194,8 +249,10 @@ fn write_keyfile(path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn init_replica_set(port: u16, logger: &Logger) -> Result<()> {
-    let uri = MONGO_CONNECTION_TEMPLATE.replace("{}", &port.to_string());
+/// Initiates a single-node replica set and waits until the node is a
+/// writable primary.
+fn init_replica_set(port: u16, deadline: Instant, logger: &Logger) -> Result<()> {
+    let uri = format!("mongodb://localhost:{port}/?directConnection=true");
     let fail = |what: &str, e: mongodb::error::Error| {
         logger.warn(format!("error while {what}: {e}"));
         Error::Replica(format!("{what}: {e}"))
@@ -208,11 +265,32 @@ fn init_replica_set(port: u16, logger: &Logger) -> Result<()> {
         .run_command(doc! { "ping": 1 })
         .run()
         .map_err(|e| fail("pinging localhost database", e))?;
+    // Name the member `localhost` explicitly: mongod would otherwise use the
+    // machine's hostname, which may not resolve or may point at an address
+    // mongod is not bound to, breaking replica set discovery in clients.
     admin
-        .run_command(doc! { "replSetInitiate": Bson::Null })
+        .run_command(doc! { "replSetInitiate": {
+            "_id": REPLICA_SET_NAME,
+            "members": [{ "_id": 0, "host": format!("localhost:{port}") }],
+        }})
         .run()
         .map_err(|e| fail("initiating replica set", e))?;
-    Ok(())
+
+    loop {
+        let hello = admin
+            .run_command(doc! { "hello": 1 })
+            .run()
+            .map_err(|e| fail("waiting for the replica set primary", e))?;
+        if hello.get_bool("isWritablePrimary").unwrap_or(false) {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(Error::Replica(
+                "timed out waiting for the replica set to elect a primary".into(),
+            ));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 impl Server {
@@ -221,7 +299,7 @@ impl Server {
         self.port
     }
 
-    /// A `mongodb://` URI to connect to.
+    /// A `mongodb://` URI to connect to, e.g. `mongodb://localhost:27017`.
     pub fn uri(&self) -> String {
         format!("mongodb://localhost:{}", self.port)
     }
@@ -232,33 +310,36 @@ impl Server {
         format!("mongodb://localhost:{}/{}", self.port, random_database())
     }
 
+    /// The replica set name (`"rs0"`) if the server runs as a replica set.
+    pub fn replica_set(&self) -> Option<&str> {
+        self.replica_set.as_deref()
+    }
+
+    /// The OS process id of `mongod`, or `None` once stopped.
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
+
     /// Kills the mongo server and removes its data. Safe to call repeatedly.
     pub fn stop(&mut self) {
-        if let Some(mut c) = self.child.take() {
-            match c.kill() {
-                Ok(()) => {
-                    let _ = c.wait();
+        for (name, proc) in [
+            ("mongod", self.child.take()),
+            ("watcher", self.watcher.take()),
+        ] {
+            if let Some(mut p) = proc {
+                if let Err(e) = p.kill() {
+                    self.logger
+                        .warn(format!("error stopping {name} process: {e}"));
                 }
-                Err(e) => self
-                    .logger
-                    .warn(format!("error stopping mongod process: {e}")),
+                // Always reap, even if kill failed because it already exited.
+                let _ = p.wait();
             }
         }
-        if let Some(mut w) = self.watcher.take() {
-            match w.kill() {
-                Ok(()) => {
-                    let _ = w.wait();
-                }
-                Err(e) => self
-                    .logger
-                    .warn(format!("error stopping watcher process: {e}")),
-            }
-        }
-        if let Some(dir) = self.db_dir.take() {
-            if let Err(e) = fs::remove_dir_all(dir) {
-                self.logger
-                    .warn(format!("error removing data directory: {e}"));
-            }
+        if let Some(dir) = self.db_dir.take()
+            && let Err(e) = fs::remove_dir_all(dir)
+        {
+            self.logger
+                .warn(format!("error removing data directory: {e}"));
         }
         if let Some(k) = self.keyfile.take() {
             let _ = fs::remove_file(k);
@@ -277,6 +358,8 @@ enum Startup {
     Failed(String),
 }
 
+const ADDR_IN_USE: &str = "address in use";
+
 // Cribbed from mongodb-memory-server's MongoInstance.ts
 struct StartupPatterns {
     ready: Regex,
@@ -292,8 +375,8 @@ impl StartupPatterns {
         let re = |s| Regex::new(s).expect("valid regex");
         StartupPatterns {
             ready: re(r"waiting for connections.*port\D*(\d+)"),
-            in_use: re("addr already in use"),
-            already_running: re("mongod already running"),
+            in_use: re("addr(ess)? already in use"),
+            already_running: re("mongod (instance )?already running"),
             permission_denied: re("mongod permission denied"),
             data_dir_not_found: re("data directory .*? not found"),
             shutting_down: re("shutting down with code"),
@@ -306,13 +389,13 @@ impl StartupPatterns {
         if let Some(c) = self.ready.captures(line) {
             return Some(match c[1].parse() {
                 Ok(p) => Startup::Port(p),
-                Err(_) => Startup::Failed(format!(
-                    "could not parse port from mongod log line: {line}"
-                )),
+                Err(_) => {
+                    Startup::Failed(format!("could not parse port from mongod log line: {line}"))
+                }
             });
         }
         if self.in_use.is_match(line) {
-            fail("address in use")
+            fail(ADDR_IN_USE)
         } else if self.already_running.is_match(line) {
             fail("already running")
         } else if self.permission_denied.is_match(line) {
@@ -328,11 +411,17 @@ impl StartupPatterns {
 }
 
 /// Relays mongod's stdout to the logger and reports exactly one startup
-/// message (port or failure) on `tx`.
+/// message (port or failure) on `tx`. Failures include mongod's last output
+/// lines to ease diagnosis.
 fn spawn_stdout_handler(stdout: impl Read + Send + 'static, log: Logger, tx: Sender<Startup>) {
     thread::spawn(move || {
         let patterns = StartupPatterns::new();
+        let mut recent = VecDeque::with_capacity(STARTUP_OUTPUT_LINES);
         let mut sent = false;
+        let with_output = |msg: String, recent: &VecDeque<String>| {
+            let lines: Vec<&str> = recent.iter().map(String::as_str).collect();
+            Startup::Failed(format!("{msg}; last mongod output:\n{}", lines.join("\n")))
+        };
         for line in BufReader::new(stdout).lines() {
             let line = match line {
                 Ok(l) => l,
@@ -342,17 +431,29 @@ fn spawn_stdout_handler(stdout: impl Read + Send + 'static, log: Logger, tx: Sen
                 }
             };
             log.debug(format!("[Mongod stdout] {line}"));
-            if !sent {
-                if let Some(msg) = patterns.classify(&line.to_lowercase()) {
-                    // Receiver may be gone after a timeout; that's fine.
-                    let _ = tx.send(msg);
-                    sent = true;
-                }
+            if sent {
+                continue;
+            }
+            if recent.len() == STARTUP_OUTPUT_LINES {
+                recent.pop_front();
+            }
+            let msg = patterns.classify(&line.to_lowercase());
+            recent.push_back(line);
+            if let Some(msg) = msg {
+                let msg = match msg {
+                    Startup::Failed(m) => with_output(m, &recent),
+                    port => port,
+                };
+                // Receiver may be gone after a timeout; that's fine.
+                let _ = tx.send(msg);
+                sent = true;
+                recent.clear();
             }
         }
         if !sent {
-            let _ = tx.send(Startup::Failed(
+            let _ = tx.send(with_output(
                 "mongod exited before startup completed".into(),
+                &recent,
             ));
         }
     });
@@ -381,7 +482,19 @@ mod tests {
     }
 
     #[test]
+    fn parses_mongod_version_output() {
+        let out = "db version v7.0.14\nBuild Info: {\n    \"version\": \"7.0.14\"\n}";
+        assert_eq!(parse_version_output(out).as_deref(), Some("7.0.14"));
+        assert_eq!(
+            parse_version_output("db version v3.6.23\ngit version: x").as_deref(),
+            Some("3.6.23")
+        );
+        assert_eq!(parse_version_output("nope"), None);
+    }
+
+    #[test]
     fn wiredtiger_for_7_and_newer() {
+        assert!(wiredtiger_only(""));
         assert!(!wiredtiger_only("6.0.4"));
         assert!(wiredtiger_only("7.0.14"));
         assert!(wiredtiger_only("8.2.0"));
@@ -400,13 +513,17 @@ mod tests {
     fn detects_startup_failures() {
         for (line, want) in [
             ("addr already in use", "address in use"),
+            (
+                r#"{"msg":"error listening on socket","attr":{"error":"address already in use"}}"#,
+                "address in use",
+            ),
             ("mongod already running", "already running"),
             ("mongod permission denied", "permission denied"),
             ("data directory /x not found", "data directory not found"),
             ("shutting down with code:48", "server shut down"),
         ] {
             match classify(line) {
-                Some(Startup::Failed(m)) => assert_eq!(m, want),
+                Some(Startup::Failed(m)) => assert_eq!(m, want, "{line}"),
                 _ => panic!("expected failure for {line}"),
             }
         }
@@ -423,7 +540,13 @@ mod tests {
         fn fake_mongod(script: &str) -> (tempfile::TempDir, PathBuf) {
             let dir = tempfile::tempdir().unwrap();
             let p = dir.path().join("mongod");
-            fs::write(&p, format!("#!/bin/sh\n{script}\n")).unwrap();
+            fs::write(
+                &p,
+                format!(
+                    "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo 'db version v6.0.4'; exit 0; }}\n{script}\n"
+                ),
+            )
+            .unwrap();
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
             (dir, p)
         }
@@ -439,13 +562,15 @@ mod tests {
 
         #[test]
         fn starts_and_stops() {
-            let (_d, bin) = fake_mongod(
-                r#"echo 'waiting for connections on port 4242'; exec sleep 30"#,
-            );
+            let (_d, bin) =
+                fake_mongod(r#"echo 'waiting for connections on port 4242'; exec sleep 30"#);
             let mut s = start_with_options(opts(bin)).unwrap();
             assert_eq!(s.port(), 4242);
             assert_eq!(s.uri(), "mongodb://localhost:4242");
-            assert!(s.uri_with_random_db().starts_with("mongodb://localhost:4242/"));
+            assert!(
+                s.uri_with_random_db()
+                    .starts_with("mongodb://localhost:4242/")
+            );
             let dir = s.db_dir.clone().unwrap();
             assert!(dir.exists());
             s.stop();
@@ -465,6 +590,79 @@ mod tests {
             let (_d, bin) = fake_mongod("exit 1");
             let err = start_with_options(opts(bin)).unwrap_err();
             assert!(err.to_string().contains("exited before startup"), "{err}");
+        }
+
+        fn fake_args_mongod(dir: &Path, version_output: &str) -> PathBuf {
+            let p = dir.join("mongod");
+            fs::write(
+                &p,
+                format!(
+                    "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo '{version_output}'; exit 0; }}\n\
+                     echo \"$@\" > {args}\necho 'waiting for connections on port 4141'\nexec sleep 30\n",
+                    args = dir.join("args").display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        }
+
+        #[test]
+        fn storage_engine_follows_detected_version() {
+            for (out, engine) in [
+                ("db version v6.0.4", "ephemeralForTest"),
+                ("db version v7.0.14", "wiredTiger"),
+                ("garbage", "wiredTiger"),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let bin = fake_args_mongod(dir.path(), out);
+                let s = start_with_options(opts(bin)).unwrap();
+                let args = fs::read_to_string(dir.path().join("args")).unwrap();
+                assert!(
+                    args.contains(&format!("--storageEngine {engine}")),
+                    "{out}: {args}"
+                );
+                drop(s);
+            }
+        }
+
+        #[test]
+        fn explicit_version_skips_detection() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = fake_args_mongod(dir.path(), "db version v7.0.14");
+            let mut o = opts(bin);
+            o.mongo_version = "6.0.4".into();
+            let _s = start_with_options(o).unwrap();
+            let args = fs::read_to_string(dir.path().join("args")).unwrap();
+            assert!(args.contains("--storageEngine ephemeralForTest"), "{args}");
+        }
+
+        #[test]
+        fn failure_includes_mongod_output() {
+            let (_d, bin) =
+                fake_mongod("echo 'boom: bad option'; echo 'shutting down with code:2'");
+            let err = start_with_options(opts(bin)).unwrap_err().to_string();
+            assert!(err.contains("server shut down"), "{err}");
+            assert!(err.contains("boom: bad option"), "{err}");
+        }
+
+        #[test]
+        fn missing_binary_is_reported_with_path() {
+            let err = start_with_options(opts("/nonexistent/mongod".into()))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("/nonexistent/mongod"), "{err}");
+        }
+
+        #[test]
+        fn exposes_pid_until_stopped() {
+            let (_d, bin) =
+                fake_mongod("echo 'waiting for connections on port 4040'; exec sleep 30");
+            let mut s = start_with_options(opts(bin)).unwrap();
+            assert!(s.pid().is_some());
+            assert!(s.replica_set().is_none());
+            s.stop();
+            assert!(s.pid().is_none());
         }
 
         #[test]

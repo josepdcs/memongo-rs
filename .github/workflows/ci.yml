@@ -1,6 +1,8 @@
 name: CI
 
 on:
+  push:
+    branches: [main]
   pull_request:
 
 permissions:
@@ -8,41 +10,78 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
   MEMONGO_CACHE_PATH: ${{ github.workspace }}/.memongo-cache
 
 jobs:
-  unit-tests:
-    name: Unit tests
+  lint:
+    name: Lint
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets
+      - run: cargo doc --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  msrv:
+    name: MSRV
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.94
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --all-targets
+
+  test:
+    name: Tests (${{ matrix.os }})
+    needs: lint
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --lib
-
-  integration-tests:
-    name: Integration tests
-    needs: unit-tests
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
       - run: cargo test --test public_api
       - run: cargo test --doc
 
   examples:
-    name: Examples (real mongod download)
-    needs: integration-tests
+    name: Examples, real mongod (${{ matrix.os }})
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
+        with:
+          path: ${{ env.MEMONGO_CACHE_PATH }}
+          key: memongo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('examples/*.rs') }}
+      - name: Run basic example (downloads a real mongod)
+        run: cargo run --example basic
+      - name: Verify mongod was cached
+        run: find "$MEMONGO_CACHE_PATH" -type f -name mongod | grep .
+      - name: Run options example (replica set)
+        run: cargo run --example options
+
+  package:
+    name: Package
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Run basic example (downloads a real mongod)
-        run: cargo run --example basic
-      - name: Verify mongod was downloaded
-        run: |
-          find "$MEMONGO_CACHE_PATH" -type f -name mongod | grep .
-      - name: Run options example (replica set)
-        run: cargo run --example options
+      - run: cargo publish --dry-run

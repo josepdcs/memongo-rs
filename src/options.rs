@@ -7,9 +7,23 @@ use crate::logger::{LogLevel, Logger};
 use crate::mongobin;
 
 /// Configuration options for a launched MongoDB binary.
+///
+/// ```no_run
+/// use std::time::Duration;
+///
+/// let server = memongo::start_with_options(memongo::Options {
+///     mongo_version: "8.0.4".into(),
+///     should_use_replica: true,
+///     startup_timeout: Duration::from_secs(30),
+///     ..Default::default()
+/// })?;
+/// # Ok::<(), memongo::Error>(())
+/// ```
 #[derive(Debug, Clone, Default)]
 pub struct Options {
-    /// Run as a single-node replica set instead of standalone.
+    /// Run as a single-node replica set (`rs0`) instead of standalone; needed
+    /// for transactions and change streams. [`crate::start_with_options`]
+    /// returns once the node is a writable primary.
     pub should_use_replica: bool,
 
     /// Port to run MongoDB on. 0 means a random (OS-assigned) free port, or
@@ -20,8 +34,9 @@ pub struct Options {
     /// location (`MEMONGO_CACHE_PATH`, `$XDG_CACHE_HOME/memongo`, ...).
     pub cache_path: Option<PathBuf>,
 
-    /// Version of MongoDB to download if `download_url` and `mongod_bin` are
-    /// not given.
+    /// Version of MongoDB to download (e.g. `"8.0.4"`) if `download_url` and
+    /// `mongod_bin` are not given. It also selects the storage engine; when
+    /// empty, it is detected by running `mongod --version`.
     pub mongo_version: String,
 
     /// If given, mongod is downloaded from this URL instead of the
@@ -68,16 +83,17 @@ impl Options {
                 if self.mongo_version.is_empty() {
                     return Err(Error::MissingVersion);
                 }
-                self.download_url = mongobin::make_download_spec(&self.mongo_version)?.download_url();
+                self.download_url =
+                    mongobin::make_download_spec(&self.mongo_version)?.download_url();
             }
         }
 
-        if self.port == 0 {
-            if let Some(p) = env("MEMONGO_MONGOD_PORT") {
-                self.port = p
-                    .parse()
-                    .map_err(|e: std::num::ParseIntError| Error::InvalidPortEnv(e.to_string()))?;
-            }
+        if self.port == 0
+            && let Some(p) = env("MEMONGO_MONGOD_PORT")
+        {
+            self.port = p
+                .parse()
+                .map_err(|e: std::num::ParseIntError| Error::InvalidPortEnv(e.to_string()))?;
         }
         if self.port == 0 {
             self.port = get_free_port().map_err(Error::FreePort)?;
@@ -119,7 +135,7 @@ fn default_cache_path() -> PathBuf {
     }
 }
 
-fn get_free_port() -> std::io::Result<u16> {
+pub(crate) fn get_free_port() -> std::io::Result<u16> {
     Ok(TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port())
 }
 

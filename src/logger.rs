@@ -2,22 +2,17 @@ use std::fmt;
 use std::sync::Arc;
 
 /// Logging verbosity level. Lower values are more verbose.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum LogLevel {
     /// Logs all messages.
     Debug = 2,
     /// Logs a small number of informational messages (default).
+    #[default]
     Info = 3,
     /// Only logs messages that indicate a potential problem.
     Warn = 4,
     /// Logs nothing.
     Silent = 10,
-}
-
-impl Default for LogLevel {
-    fn default() -> Self {
-        LogLevel::Info
-    }
 }
 
 type Sink = Arc<dyn Fn(&str) + Send + Sync>;
@@ -32,15 +27,20 @@ pub struct Logger {
 
 impl fmt::Debug for Logger {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Logger").field("level", &self.level).finish()
+        f.debug_struct("Logger")
+            .field("level", &self.level)
+            .finish()
     }
 }
 
 impl Logger {
+    /// A logger that prints messages at `level` or above to stdout.
     pub fn new(level: LogLevel) -> Self {
         Self::with_sink(level, |line| println!("{line}"))
     }
 
+    /// A logger that passes messages at `level` or above to `sink`, e.g. to
+    /// forward them to `tracing`/`log` or capture them in tests.
     pub fn with_sink(level: LogLevel, sink: impl Fn(&str) + Send + Sync + 'static) -> Self {
         Logger {
             level,
@@ -48,18 +48,26 @@ impl Logger {
         }
     }
 
+    /// The configured level.
+    pub fn level(&self) -> LogLevel {
+        self.level
+    }
+
+    /// Logs a debug message.
     pub fn debug(&self, msg: impl fmt::Display) {
         if self.level <= LogLevel::Debug {
             (self.sink)(&format!("[memongo] [DEBUG] {msg}"));
         }
     }
 
+    /// Logs an informational message.
     pub fn info(&self, msg: impl fmt::Display) {
         if self.level <= LogLevel::Info {
             (self.sink)(&format!("[memongo] [INFO]  {msg}"));
         }
     }
 
+    /// Logs a warning.
     pub fn warn(&self, msg: impl fmt::Display) {
         if self.level <= LogLevel::Warn {
             (self.sink)(&format!("[memongo] [WARN]  {msg}"));

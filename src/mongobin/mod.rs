@@ -1,5 +1,10 @@
+//! Locating and downloading `mongod` binaries.
+//!
+//! Most users only need [`crate::start`]; these lower-level helpers are
+//! exposed to pre-download binaries (e.g. in a CI cache step) or to inspect
+//! which URL would be used on a given system.
 mod download_spec;
 mod get_or_download;
 
-pub use download_spec::{make_download_spec, make_download_spec_for, DownloadSpec, SystemInfo};
+pub use download_spec::{DownloadSpec, SystemInfo, make_download_spec, make_download_spec_for};
 pub use get_or_download::{directory_name_for_url, get_or_download_mongod};
