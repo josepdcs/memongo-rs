@@ -53,13 +53,21 @@ pub struct Options {
     /// Level to log at. Defaults to [`LogLevel::Info`].
     pub log_level: LogLevel,
 
-    /// How long to wait for mongod to start and report a port, excluding
-    /// download time. Zero means the default of 10 seconds.
+    /// How long to wait for mongod to become ready, excluding download time.
+    /// With `should_use_replica` it also covers initiating the replica set
+    /// and electing a primary. Zero means the default of 10 seconds.
     pub startup_timeout: Duration,
+
+    /// Maximum time to download the mongod tarball. The download also fails
+    /// if the server sends no data for a minute. Zero means the default of
+    /// 10 minutes ([`mongobin::DEFAULT_DOWNLOAD_TIMEOUT`]).
+    pub download_timeout: Duration,
 
     /// Pass `--auth` to mongod.
     pub auth: bool,
 }
+
+const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
@@ -100,7 +108,10 @@ impl Options {
         }
 
         if self.startup_timeout.is_zero() {
-            self.startup_timeout = Duration::from_secs(10);
+            self.startup_timeout = DEFAULT_STARTUP_TIMEOUT;
+        }
+        if self.download_timeout.is_zero() {
+            self.download_timeout = mongobin::DEFAULT_DOWNLOAD_TIMEOUT;
         }
         Ok(())
     }
@@ -116,7 +127,12 @@ impl Options {
             return Ok(bin.clone());
         }
         let cache = self.cache_path.as_deref().expect("filled by fill_defaults");
-        mongobin::get_or_download_mongod(&self.download_url, cache, &self.get_logger())
+        mongobin::get_or_download_mongod(
+            &self.download_url,
+            cache,
+            self.download_timeout,
+            &self.get_logger(),
+        )
     }
 }
 
@@ -153,6 +169,7 @@ mod tests {
         o.fill_defaults().unwrap();
         assert_ne!(o.port, 0);
         assert_eq!(o.startup_timeout, Duration::from_secs(10));
+        assert_eq!(o.download_timeout, Duration::from_secs(600));
     }
 
     #[test]

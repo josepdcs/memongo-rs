@@ -3,7 +3,7 @@
 [![CI](https://github.com/josepdcs/memongo-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/josepdcs/memongo-rs/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/memongo.svg)](https://crates.io/crates/memongo)
 [![docs.rs](https://docs.rs/memongo/badge.svg)](https://docs.rs/memongo)
-[![MSRV](https://img.shields.io/badge/MSRV-1.94-blue.svg)](Cargo.toml)
+[![MSRV](https://img.shields.io/badge/MSRV-1.94.1-blue.svg)](Cargo.toml)
 
 Spin up a **real, ephemeral MongoDB server** for your tests, straight from Rust.
 
@@ -27,7 +27,7 @@ memongo = "0.1"
 mongodb = { version = "3", features = ["sync"] }
 ```
 
-The API is **synchronous**, but it can be called from async tests too (e.g. `#[tokio::test]`): the blocking work runs on a dedicated thread. The minimum supported Rust version is **1.94**.
+The API is **synchronous**, but it can be called from async tests too (e.g. `#[tokio::test]`): the blocking work runs on a dedicated thread. The minimum supported Rust version is **1.94.1** (required by the `mongodb` driver).
 
 ## Quick start
 
@@ -105,6 +105,7 @@ let server = memongo::start_with_options(Options {
     cache_path: Some("/tmp/memongo-cache".into()),
     log_level: LogLevel::Warn,
     startup_timeout: Duration::from_secs(30),
+    download_timeout: Duration::from_secs(300),
     ..Default::default()
 })?;
 ```
@@ -119,7 +120,8 @@ let server = memongo::start_with_options(Options {
 | `port` | Port to listen on; `0` picks a free one (retried if another process grabs it first). |
 | `auth` | Start with `--auth` (a keyfile is generated automatically when combined with a replica set). |
 | `logger` / `log_level` | Custom [`Logger`] sink and verbosity (`Debug`, `Info`, `Warn`, `Silent`). |
-| `startup_timeout` | How long to wait for mongod to become ready (download time excluded). Default 10 s. |
+| `startup_timeout` | How long to wait for mongod to become ready, including replica set initiation (download time excluded). Default 10 s. |
+| `download_timeout` | Maximum time to download the mongod tarball; it also fails after 60 s without receiving data. Default 10 min. |
 
 ### Custom logging
 

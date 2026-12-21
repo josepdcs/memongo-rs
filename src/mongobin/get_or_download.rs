@@ -12,6 +12,17 @@ use tempfile::NamedTempFile;
 use crate::error::{Error, Result};
 use crate::logger::Logger;
 
+/// Default limit for the whole tarball download, used by
+/// [`Options::download_timeout`](crate::Options::download_timeout).
+pub const DEFAULT_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Fails the download if the server sends nothing for this long.
+const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(60);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const CHECKSUM_TIMEOUT: Duration = Duration::from_secs(30);
+/// A `sha256sum` line is ~100 bytes; anything bigger is not a checksum file.
+const MAX_CHECKSUM_SIZE: u64 = 4096;
+
 /// Returns the path to the mongod binary from the tarball at `url`. If the URL
 /// has not been downloaded yet it is downloaded and saved to the cache;
 /// otherwise the cached path is returned.
@@ -20,7 +31,16 @@ use crate::logger::Logger;
 /// serialized with a lock file, so the tarball is downloaded only once. When
 /// MongoDB publishes a `<url>.sha256` checksum, the tarball is verified
 /// against it.
-pub fn get_or_download_mongod(url: &str, cache_path: &Path, logger: &Logger) -> Result<PathBuf> {
+///
+/// The download fails with [`Error::Download`] if it takes longer than
+/// `timeout` (pass [`DEFAULT_DOWNLOAD_TIMEOUT`] if unsure) or if the server
+/// stops sending data for a minute.
+pub fn get_or_download_mongod(
+    url: &str,
+    cache_path: &Path,
+    timeout: Duration,
+    logger: &Logger,
+) -> Result<PathBuf> {
     let dir_path = cache_path.join(directory_name_for_url(url)?);
     let mongod_path = dir_path.join("mongod");
 
@@ -56,12 +76,22 @@ pub fn get_or_download_mongod(url: &str, cache_path: &Path, logger: &Logger) -> 
         mongod_path.display()
     ));
     let start = Instant::now();
+    let deadline = start + timeout;
 
     let client = http_client()?;
-    let expected_sha256 = fetch_sha256(&client, url, logger);
+    let expected_sha256 = fetch_sha256(&client, url, CHECKSUM_TIMEOUT.min(timeout), logger);
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(Error::Download(format!(
+            "download of {url} did not finish within {timeout:?}"
+        )));
+    }
 
+    // reqwest's blocking timeout bounds each read (an inactivity limit); the
+    // DeadlineReader below bounds the whole transfer.
     let resp = client
         .get(url)
+        .timeout(INACTIVITY_TIMEOUT.min(remaining))
         .send()
         .map_err(|e| Error::Download(format!("error getting tarball from {url}: {e}")))?;
     if !resp.status().is_success() {
@@ -73,7 +103,11 @@ pub fn get_or_download_mongod(url: &str, cache_path: &Path, logger: &Logger) -> 
 
     // Stream straight from the response through gunzip and untar, hashing
     // the compressed bytes on the way.
-    let mut hashing = HashingReader::new(resp);
+    let mut hashing = HashingReader::new(DeadlineReader {
+        inner: resp,
+        deadline,
+        timeout,
+    });
     let tmp = extract_mongod(GzDecoder::new(&mut hashing), &dir_path, url)?;
 
     if let Some(expected) = expected_sha256 {
@@ -103,26 +137,61 @@ pub fn get_or_download_mongod(url: &str, cache_path: &Path, logger: &Logger) -> 
 }
 
 fn http_client() -> Result<reqwest::blocking::Client> {
-    // The blocking client times out whole requests after 30s by default,
-    // which is too short for a ~100 MB tarball on a slow connection.
     reqwest::blocking::Client::builder()
-        .timeout(None)
-        .connect_timeout(Duration::from_secs(30))
+        .timeout(INACTIVITY_TIMEOUT)
+        .connect_timeout(CONNECT_TIMEOUT)
         .build()
         .map_err(|e| Error::Download(format!("error building HTTP client: {e}")))
 }
 
+/// Fails reads with `TimedOut` once `deadline` has passed.
+struct DeadlineReader<R> {
+    inner: R,
+    deadline: Instant,
+    timeout: Duration,
+}
+
+impl<R: Read> Read for DeadlineReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if Instant::now() > self.deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("download did not finish within {:?}", self.timeout),
+            ));
+        }
+        self.inner.read(buf)
+    }
+}
+
+/// `<url>.sha256`, appending to the path so query strings and fragments
+/// are not altered.
+fn checksum_url(url: &str) -> Option<url::Url> {
+    let mut u = url::Url::parse(url).ok()?;
+    let path = format!("{}.sha256", u.path());
+    u.set_path(&path);
+    u.set_fragment(None);
+    Some(u)
+}
+
 /// Fetches the checksum MongoDB publishes next to each tarball. Returns
 /// `None` if it is not available (e.g. a custom download URL).
-fn fetch_sha256(client: &reqwest::blocking::Client, url: &str, logger: &Logger) -> Option<String> {
-    let sha_url = format!("{url}.sha256");
-    let body = client
-        .get(&sha_url)
+fn fetch_sha256(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    timeout: Duration,
+    logger: &Logger,
+) -> Option<String> {
+    let sha_url = checksum_url(url)?;
+    let mut body = String::new();
+    let ok = client
+        .get(sha_url.clone())
+        .timeout(timeout)
         .send()
         .ok()
         .filter(|r| r.status().is_success())
-        .and_then(|r| r.text().ok());
-    let hash = body.as_deref().and_then(parse_sha256_file);
+        .and_then(|r| r.take(MAX_CHECKSUM_SIZE).read_to_string(&mut body).ok())
+        .is_some();
+    let hash = ok.then(|| parse_sha256_file(&body)).flatten();
     if hash.is_none() {
         logger.debug(format!(
             "no checksum available at {sha_url}; skipping verification"
@@ -307,6 +376,63 @@ mod tests {
     }
 
     #[test]
+    fn checksum_url_appends_to_path() {
+        let u = |s| checksum_url(s).unwrap().to_string();
+        assert_eq!(
+            u("https://fastdl.mongodb.org/linux/m-8.0.4.tgz"),
+            "https://fastdl.mongodb.org/linux/m-8.0.4.tgz.sha256"
+        );
+        assert_eq!(
+            u("https://mirror.example/m.tgz?token=abc#frag"),
+            "https://mirror.example/m.tgz.sha256?token=abc"
+        );
+        assert!(checksum_url("not a url").is_none());
+    }
+
+    #[test]
+    fn stalled_server_hits_download_timeout() {
+        // Accepts connections but never answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let _conns: Vec<_> = listener.incoming().collect();
+        });
+        let cache = tempfile::tempdir().unwrap();
+        let start = Instant::now();
+        let err = get_or_download_mongod(
+            &format!("http://127.0.0.1:{port}/m.tgz"),
+            cache.path(),
+            Duration::from_millis(500),
+            &Logger::new(LogLevel::Silent),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Download(_)), "{err}");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn deadline_reader_times_out() {
+        let mut r = DeadlineReader {
+            inner: &b"data"[..],
+            deadline: Instant::now() - Duration::from_secs(1),
+            timeout: Duration::from_secs(1),
+        };
+        let err = r.read(&mut [0; 4]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+        let mut r = DeadlineReader {
+            inner: &b"data"[..],
+            deadline: Instant::now() + Duration::from_secs(60),
+            timeout: Duration::from_secs(60),
+        };
+        assert_eq!(r.read(&mut [0; 4]).unwrap(), 4);
+    }
+
+    #[test]
     fn parses_sha256_files() {
         let h = "b4cf8caae108785135ecc8b86ad8ed6df5d6efb84b9b95a50ecba2fc246ce084";
         assert_eq!(
@@ -336,7 +462,8 @@ mod tests {
         fs::write(dir.join("mongod"), b"x").unwrap();
 
         let logger = Logger::new(LogLevel::Silent);
-        let p = get_or_download_mongod(url, cache.path(), &logger).unwrap();
+        let p =
+            get_or_download_mongod(url, cache.path(), DEFAULT_DOWNLOAD_TIMEOUT, &logger).unwrap();
         assert_eq!(p, dir.join("mongod"));
     }
 }

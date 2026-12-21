@@ -9,6 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use mongodb::bson::doc;
+use mongodb::options::ClientOptions;
 use regex::Regex;
 
 use crate::error::{Error, Result};
@@ -217,6 +218,8 @@ fn launch(opts: &Options, bin_path: &Path, logger: &Logger) -> Result<Server> {
 
     logger.debug("Started watcher; waiting for mongod to report port number");
     let startup = Instant::now();
+    // A single budget covers mongod reporting its port and replica set setup.
+    let deadline = startup + opts.startup_timeout;
 
     server.port = match rx.recv_timeout(opts.startup_timeout) {
         Ok(Startup::Port(p)) => p,
@@ -230,8 +233,7 @@ fn launch(opts: &Options, bin_path: &Path, logger: &Logger) -> Result<Server> {
     ));
 
     if opts.should_use_replica {
-        let deadline = Instant::now() + opts.startup_timeout;
-        init_replica_set(server.port, deadline, logger)?;
+        init_replica_set_within(server.port, deadline, logger)?;
         server.replica_set = Some(REPLICA_SET_NAME.into());
         logger.debug("Started mongo replica");
     }
@@ -249,18 +251,53 @@ fn write_keyfile(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Runs [`init_replica_set`] on a helper thread so that `deadline` is
+/// enforced even if mongod stops responding mid-command. On timeout the
+/// caller drops the `Server`, killing mongod, which unblocks the helper.
+fn init_replica_set_within(port: u16, deadline: Instant, logger: &Logger) -> Result<()> {
+    let (tx, rx) = mpsc::channel();
+    let log = logger.clone();
+    thread::spawn(move || {
+        let _ = tx.send(init_replica_set(port, deadline, &log));
+    });
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(remaining) {
+        Ok(r) => r,
+        Err(_) => {
+            logger.warn("timed out initiating the replica set");
+            Err(Error::StartupTimeout)
+        }
+    }
+}
+
 /// Initiates a single-node replica set and waits until the node is a
-/// writable primary.
+/// writable primary, giving up at `deadline`.
 fn init_replica_set(port: u16, deadline: Instant, logger: &Logger) -> Result<()> {
-    let uri = format!("mongodb://localhost:{port}/?directConnection=true");
     let fail = |what: &str, e: mongodb::error::Error| {
         logger.warn(format!("error while {what}: {e}"));
         Error::Replica(format!("{what}: {e}"))
     };
+    let remaining = || {
+        let r = deadline.saturating_duration_since(Instant::now());
+        if r.is_zero() {
+            Err(Error::StartupTimeout)
+        } else {
+            Ok(r)
+        }
+    };
 
-    let client = mongodb::sync::Client::with_uri_str(&uri)
+    let mut client_opts =
+        ClientOptions::parse(format!("mongodb://localhost:{port}/?directConnection=true"))
+            .run()
+            .map_err(|e| fail("parsing the connection string", e))?;
+    // Bound server selection and connecting by the remaining budget.
+    client_opts.server_selection_timeout = Some(remaining()?);
+    client_opts.connect_timeout = Some(remaining()?);
+    let client = mongodb::sync::Client::with_options(client_opts)
         .map_err(|e| fail("connecting to localhost database", e))?;
     let admin = client.database("admin");
+
+    remaining()?;
     admin
         .run_command(doc! { "ping": 1 })
         .run()
@@ -268,6 +305,7 @@ fn init_replica_set(port: u16, deadline: Instant, logger: &Logger) -> Result<()>
     // Name the member `localhost` explicitly: mongod would otherwise use the
     // machine's hostname, which may not resolve or may point at an address
     // mongod is not bound to, breaking replica set discovery in clients.
+    remaining()?;
     admin
         .run_command(doc! { "replSetInitiate": {
             "_id": REPLICA_SET_NAME,
@@ -277,19 +315,34 @@ fn init_replica_set(port: u16, deadline: Instant, logger: &Logger) -> Result<()>
         .map_err(|e| fail("initiating replica set", e))?;
 
     loop {
-        let hello = admin
-            .run_command(doc! { "hello": 1 })
-            .run()
-            .map_err(|e| fail("waiting for the replica set primary", e))?;
-        if hello.get_bool("isWritablePrimary").unwrap_or(false) {
+        remaining()?;
+        if is_writable_primary(&admin)
+            .map_err(|e| fail("waiting for the replica set primary", e))?
+        {
             return Ok(());
         }
-        if Instant::now() > deadline {
-            return Err(Error::Replica(
-                "timed out waiting for the replica set to elect a primary".into(),
-            ));
-        }
         thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Uses `hello`, falling back to the legacy `isMaster` on servers that lack
+/// it (e.g. 4.4.0 and 4.4.1; `hello` was backported only to later patches).
+fn is_writable_primary(admin: &mongodb::sync::Database) -> mongodb::error::Result<bool> {
+    const COMMAND_NOT_FOUND: i32 = 59;
+    match admin.run_command(doc! { "hello": 1 }).run() {
+        Ok(reply) => Ok(reply.get_bool("isWritablePrimary").unwrap_or(false)),
+        Err(e) if command_error_code(&e) == Some(COMMAND_NOT_FOUND) => {
+            let reply = admin.run_command(doc! { "isMaster": 1 }).run()?;
+            Ok(reply.get_bool("ismaster").unwrap_or(false))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn command_error_code(e: &mongodb::error::Error) -> Option<i32> {
+    match e.kind.as_ref() {
+        mongodb::error::ErrorKind::Command(c) => Some(c.code),
+        _ => None,
     }
 }
 

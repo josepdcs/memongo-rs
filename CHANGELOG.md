@@ -22,6 +22,8 @@ Initial release: a Rust port of
 - The `mongod` version is detected automatically when using `mongod_bin`.
 - Safe to call from async tests (e.g. `#[tokio::test]`).
 - Automatic retry when a randomly chosen port is taken before mongod binds it.
+- Configurable `download_timeout` (default 10 minutes) plus a 60 s inactivity
+  limit; `startup_timeout` also bounds replica set initiation.
 
 [Unreleased]: https://github.com/josepdcs/memongo-rs/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/josepdcs/memongo-rs/releases/tag/v0.1.0
