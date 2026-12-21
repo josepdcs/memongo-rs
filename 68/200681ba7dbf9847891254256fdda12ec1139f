@@ -1,0 +1,19 @@
+src/server.rs
+  s_f1e595d860562b::t_8fd8d90515568d 118-125,143-161,215-221
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "68200681ba7dbf9847891254256fdda12ec1139f",
+  "prompts": {},
+  "sessions": {
+    "s_f1e595d860562b": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "bdef4468-09b6-4b20-b55a-2cb125ed2ed2",
+        "model": "claude-opus-5.5"
+      },
+      "human_author": "Josep Damià Carbonell Seguí <josepdcs@ext.inditex.com>"
+    }
+  }
+}
