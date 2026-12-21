@@ -1,0 +1,19 @@
+README.md
+  s_f1e595d860562b::t_cca8f3c57128c5 190-225
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "d5d3b4751a1d67aa1df97161adafa934a751228c",
+  "prompts": {},
+  "sessions": {
+    "s_f1e595d860562b": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "bdef4468-09b6-4b20-b55a-2cb125ed2ed2",
+        "model": "unknown"
+      },
+      "human_author": "Josep Damià Carbonell Seguí <josepdcs@ext.inditex.com>"
+    }
+  }
+}
