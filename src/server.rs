@@ -115,13 +115,14 @@ fn start_blocking(mut opts: Options) -> Result<Server> {
 /// Runs `mongod --version` and extracts `x.y.z` from `db version vx.y.z`,
 /// giving up at `deadline`.
 fn detect_version(bin: &Path, deadline: Instant) -> Option<String> {
-    let mut child = Command::new(bin)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+    let mut child = spawn(
+        Command::new(bin)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .ok()?;
 
     // Read on a helper thread: stdout may stay open after the process exits
     // (e.g. a wrapper script leaving a background child behind).
@@ -137,6 +138,25 @@ fn detect_version(bin: &Path, deadline: Instant) -> Option<String> {
     let _ = child.kill();
     let _ = child.wait();
     parse_version_output(&out.ok()?.ok()?)
+}
+
+/// Spawns `cmd`, retrying briefly on `ETXTBSY`. A freshly written binary
+/// (e.g. just downloaded) can be briefly "busy" when another thread forks
+/// while its write handle is still open: the forked child holds a copy of
+/// the handle until it execs.
+fn spawn(cmd: &mut Command) -> std::io::Result<Child> {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match cmd.spawn() {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            r => return r,
+        }
+    }
 }
 
 fn parse_version_output(out: &str) -> Option<String> {
@@ -192,12 +212,13 @@ fn launch(opts: &Options, bin_path: &Path, deadline: Instant, logger: &Logger) -
     args.extend(["--storageEngine".into(), engine.into()]);
 
     logger.debug(format!("Starting mongod with args {args:?}"));
-    let child = Command::new(bin_path)
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
+    let child = spawn(
+        Command::new(bin_path)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    );
 
     // From here on, dropping `server` stops mongod and removes its files.
     let mut server = Server {
