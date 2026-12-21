@@ -6,6 +6,40 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `Options` builder: `Options::new(version)`, one chainable setter per option
+  and `Options::start()`
+  ([#3](https://github.com/josepdcs/memongo-rs/issues/3)).
+- `#[must_use]` on `Options` and `Server`, so a server that is dropped right
+  away (and therefore stopped) is reported.
+
+### Changed (breaking)
+
+- `Options` is now `#[non_exhaustive]`: it can no longer be built with a struct
+  literal. Fields stay public and can still be read and assigned.
+- `Options::download_url` is now `Option<String>` (was `String`, empty meaning
+  unset).
+- `Options::should_use_replica` was renamed to `Options::replica_set`.
+
+### Migrating from 0.1
+
+```rust
+// 0.1
+let server = memongo::start_with_options(Options {
+    mongo_version: "8.0.4".into(),
+    should_use_replica: true,
+    download_url: "https://mirror/m.tgz".into(),
+    ..Default::default()
+})?;
+
+// 0.2
+let server = Options::new("8.0.4")
+    .replica_set(true)
+    .download_url("https://mirror/m.tgz")
+    .start()?;
+```
+
 ## [0.1.0]
 
 Initial release: a Rust port of

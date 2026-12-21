@@ -73,12 +73,11 @@ fn start_without_any_source_fails() {
 #[tokio::test]
 async fn can_be_called_from_an_async_test() {
     let cache = tempfile::tempdir().unwrap();
-    let err = memongo::start_with_options(Options {
-        download_url: "http://127.0.0.1:9/mongodb-linux-x86_64-0.0.0.tgz".into(),
-        cache_path: Some(cache.path().into()),
-        log_level: LogLevel::Silent,
-        ..Default::default()
-    });
+    let err = Options::default()
+        .download_url("http://127.0.0.1:9/mongodb-linux-x86_64-0.0.0.tgz")
+        .cache_path(cache.path())
+        .log_level(LogLevel::Silent)
+        .start();
     if std::env::var_os("MEMONGO_MONGOD_BIN").is_none() {
         assert!(matches!(err, Err(Error::Download(_))), "{err:?}");
     }
@@ -104,18 +103,16 @@ mod with_fake_mongod {
     }
 
     fn opts(bin: std::path::PathBuf) -> Options {
-        Options {
-            mongod_bin: Some(bin),
-            log_level: LogLevel::Silent,
-            startup_timeout: Duration::from_secs(3),
-            ..Default::default()
-        }
+        Options::default()
+            .mongod_bin(bin)
+            .log_level(LogLevel::Silent)
+            .startup_timeout(Duration::from_secs(3))
     }
 
     #[test]
     fn server_exposes_port_and_uris() {
         let (_d, bin) = fake_mongod("echo 'waiting for connections on port 4343'; exec sleep 30");
-        let mut server = memongo::start_with_options(opts(bin)).unwrap();
+        let mut server = opts(bin).start().unwrap();
         assert_eq!(server.port(), 4343);
         assert_eq!(server.uri(), "mongodb://localhost:4343");
         let uri = server.uri_with_random_db();

@@ -66,7 +66,8 @@ cargo run --example options   # replica set + custom logger
 | Function | Description |
 | --- | --- |
 | `memongo::start(version)` | Starts MongoDB `version` (e.g. `"8.0.4"`) with default options. |
-| `memongo::start_with_options(Options)` | Starts with full control over the configuration. |
+| `Options::new(version)…start()` | Starts with full control over the configuration (builder). |
+| `memongo::start_with_options(Options)` | Same as `Options::start`. |
 
 The returned `Server` exposes:
 
@@ -75,7 +76,7 @@ The returned `Server` exposes:
 | `port()` | The port mongod listens on. |
 | `uri()` | `mongodb://localhost:PORT` |
 | `uri_with_random_db()` | `mongodb://localhost:PORT/<random name>` — handy to isolate each test in its own database on a shared server. |
-| `replica_set()` | `Some("rs0")` when started with `should_use_replica`. |
+| `replica_set()` | `Some("rs0")` when started with `Options::replica_set(true)`. |
 | `pid()` | Process id of `mongod` (`None` once stopped). |
 | `stop()` | Stops mongod and removes its data now. Safe to call repeatedly; also called on drop. |
 
@@ -93,35 +94,37 @@ let db = client.default_database().expect("uri contains a database");
 
 ### Options
 
+`Options` is configured with a builder: start from `Options::new(version)` (or `Options::default()`), chain the setters you need and call `.start()`.
+
 ```rust
 use std::time::Duration;
 use memongo::{LogLevel, Options};
 
-let server = memongo::start_with_options(Options {
-    mongo_version: "8.0.4".into(),
-    should_use_replica: true,               // single-node replica set (needed for transactions)
-    auth: false,                            // pass --auth to mongod
-    port: 0,                                // 0 = free port chosen by the OS
-    cache_path: Some("/tmp/memongo-cache".into()),
-    log_level: LogLevel::Warn,
-    startup_timeout: Duration::from_secs(30),
-    download_timeout: Duration::from_secs(300),
-    ..Default::default()
-})?;
+let server = Options::new("8.0.4")
+    .replica_set(true)                      // single-node replica set (needed for transactions)
+    .auth(false)                            // pass --auth to mongod
+    .port(0)                                // 0 = free port chosen by the OS
+    .cache_path("/tmp/memongo-cache")
+    .log_level(LogLevel::Warn)
+    .startup_timeout(Duration::from_secs(30))
+    .download_timeout(Duration::from_secs(300))
+    .start()?;
 ```
 
-| Option | Meaning |
+`Options` is `#[non_exhaustive]`, so new options can be added in minor releases without breaking your code. Its fields stay public, so you can still read them or assign them (`opts.port = 27017`), but you cannot build it with a struct literal.
+
+| Builder method | Meaning |
 | --- | --- |
-| `mongo_version` | Version to download if neither `download_url` nor `mongod_bin` is set. Also used to pick the storage engine; when empty it is detected by running `mongod --version`. |
-| `download_url` | Download `mongod` from this URL instead of the auto-detected one. |
-| `mongod_bin` | Use this local binary; nothing is downloaded. |
-| `cache_path` | Where downloaded binaries are cached. |
-| `should_use_replica` | Run as a single-node replica set (`rs0`); startup waits until it is a writable primary. Needed for transactions and change streams. |
-| `port` | Port to listen on; `0` picks a free one (retried if another process grabs it first). |
-| `auth` | Start with `--auth` (a keyfile is generated automatically when combined with a replica set). |
-| `logger` / `log_level` | Custom [`Logger`] sink and verbosity (`Debug`, `Info`, `Warn`, `Silent`). |
-| `startup_timeout` | How long to wait for mongod to become ready: version detection, startup and replica set initiation (download time excluded). Default 10 s. |
-| `download_timeout` | Maximum time to download the mongod tarball; it also fails after 60 s without receiving data. Default 10 min. |
+| `new(version)` / `mongo_version(version)` | Version to download if neither `download_url` nor `mongod_bin` is set. Also used to pick the storage engine; when empty it is detected by running `mongod --version`. |
+| `download_url(url)` | Download `mongod` from this URL instead of the auto-detected one. |
+| `mongod_bin(path)` | Use this local binary; nothing is downloaded. |
+| `cache_path(path)` | Where downloaded binaries are cached. |
+| `replica_set(bool)` | Run as a single-node replica set (`rs0`); startup waits until it is a writable primary. Needed for transactions and change streams. |
+| `port(u16)` | Port to listen on; `0` picks a free one (retried if another process grabs it first). |
+| `auth(bool)` | Start with `--auth` (a keyfile is generated automatically when combined with a replica set). |
+| `logger(Logger)` / `log_level(LogLevel)` | Custom [`Logger`] sink and verbosity (`Debug`, `Info`, `Warn`, `Silent`). |
+| `startup_timeout(Duration)` | How long to wait for mongod to become ready: version detection, startup and replica set initiation (download time excluded). Default 10 s. |
+| `download_timeout(Duration)` | Maximum time to download the mongod tarball; it also fails after 60 s without receiving data. Default 10 min. |
 
 ### Custom logging
 
@@ -132,13 +135,11 @@ use memongo::{LogLevel, Logger, Options};
 let lines = Arc::new(Mutex::new(Vec::<String>::new()));
 let sink = lines.clone();
 
-let server = memongo::start_with_options(Options {
-    mongo_version: "7.0.14".into(),
-    logger: Some(Logger::with_sink(LogLevel::Debug, move |l| {
+let server = Options::new("7.0.14")
+    .logger(Logger::with_sink(LogLevel::Debug, move |l| {
         sink.lock().unwrap().push(l.to_string())
-    })),
-    ..Default::default()
-})?;
+    }))
+    .start()?;
 ```
 
 ### Async tests
@@ -156,12 +157,11 @@ async fn works_in_async_tests() -> Result<(), Box<dyn std::error::Error>> {
 ### Using a pre-installed or pre-downloaded mongod
 
 ```rust
-let server = memongo::start_with_options(Options {
-    mongod_bin: Some("/usr/bin/mongod".into()),
-    // Optional: detected with `mongod --version` when empty.
-    mongo_version: "7.0.14".into(),
-    ..Default::default()
-})?;
+// The version is detected with `mongod --version`; `Options::new("7.0.14")`
+// would skip the detection.
+let server = Options::default()
+    .mongod_bin("/usr/bin/mongod")
+    .start()?;
 ```
 
 ### Error handling
