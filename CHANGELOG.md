@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-21
+
 ### Added
 
 - `Options` builder: `Options::new(version)`, one chainable setter per option
@@ -40,7 +42,7 @@ let server = Options::new("8.0.4")
     .start()?;
 ```
 
-## [0.1.0]
+## [0.1.0] - 2026-12-21
 
 Initial release: a Rust port of
 [tryvium-travels/memongo](https://github.com/tryvium-travels/memongo).
@@ -59,5 +61,6 @@ Initial release: a Rust port of
 - Configurable `download_timeout` (default 10 minutes) plus a 60 s inactivity
   limit; `startup_timeout` also bounds replica set initiation.
 
-[Unreleased]: https://github.com/josepdcs/memongo-rs/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/josepdcs/memongo-rs/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/josepdcs/memongo-rs/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/josepdcs/memongo-rs/releases/tag/v0.1.0

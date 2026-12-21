@@ -56,7 +56,9 @@ jobs:
 
   examples:
     name: Examples, real mongod (${{ matrix.os }})
-    needs: test
+    # Depend on lint only: needing the whole `test` matrix would make the
+    # Linux examples wait for (often queued) macOS runners.
+    needs: lint
     strategy:
       fail-fast: false
       matrix:
