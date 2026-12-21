@@ -23,7 +23,7 @@ This crate is a Rust port of [tryvium-travels/memongo](https://github.com/tryviu
 
 ```toml
 [dev-dependencies]
-memongo = "0.1"
+memongo = "0.2"
 mongodb = { version = "3", features = ["sync"] }
 ```
 
