@@ -7,9 +7,23 @@ use crate::logger::{LogLevel, Logger};
 use crate::mongobin;
 
 /// Configuration options for a launched MongoDB binary.
+///
+/// ```no_run
+/// use std::time::Duration;
+///
+/// let server = memongo::start_with_options(memongo::Options {
+///     mongo_version: "8.0.4".into(),
+///     should_use_replica: true,
+///     startup_timeout: Duration::from_secs(30),
+///     ..Default::default()
+/// })?;
+/// # Ok::<(), memongo::Error>(())
+/// ```
 #[derive(Debug, Clone, Default)]
 pub struct Options {
-    /// Run as a single-node replica set instead of standalone.
+    /// Run as a single-node replica set (`rs0`) instead of standalone; needed
+    /// for transactions and change streams. [`crate::start_with_options`]
+    /// returns once the node is a writable primary.
     pub should_use_replica: bool,
 
     /// Port to run MongoDB on. 0 means a random (OS-assigned) free port, or
@@ -20,8 +34,9 @@ pub struct Options {
     /// location (`MEMONGO_CACHE_PATH`, `$XDG_CACHE_HOME/memongo`, ...).
     pub cache_path: Option<PathBuf>,
 
-    /// Version of MongoDB to download if `download_url` and `mongod_bin` are
-    /// not given.
+    /// Version of MongoDB to download (e.g. `"8.0.4"`) if `download_url` and
+    /// `mongod_bin` are not given. It also selects the storage engine; when
+    /// empty, it is detected by running `mongod --version`.
     pub mongo_version: String,
 
     /// If given, mongod is downloaded from this URL instead of the
@@ -38,20 +53,32 @@ pub struct Options {
     /// Level to log at. Defaults to [`LogLevel::Info`].
     pub log_level: LogLevel,
 
-    /// How long to wait for mongod to start and report a port, excluding
-    /// download time. Zero means the default of 10 seconds.
+    /// How long to wait for mongod to become ready, excluding download time.
+    /// It covers detecting the version (when `mongo_version` is empty),
+    /// starting mongod (including port collision retries) and, with
+    /// `should_use_replica`, initiating the replica set and electing a
+    /// primary. Zero means the default of 10 seconds.
     pub startup_timeout: Duration,
+
+    /// Maximum time to download the mongod tarball. The download also fails
+    /// if the server sends no data for a minute. Zero means the default of
+    /// 10 minutes ([`mongobin::DEFAULT_DOWNLOAD_TIMEOUT`]).
+    pub download_timeout: Duration,
 
     /// Pass `--auth` to mongod.
     pub auth: bool,
 }
+
+const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
 impl Options {
-    pub(crate) fn fill_defaults(&mut self) -> Result<()> {
+    /// Resolves environment variables and defaults. Returns whether the port
+    /// was picked automatically (and may therefore be retried on collision).
+    pub(crate) fn fill_defaults(&mut self) -> Result<bool> {
         if self.mongod_bin.is_none() {
             self.mongod_bin = env("MEMONGO_MONGOD_BIN").map(PathBuf::from);
         }
@@ -68,25 +95,30 @@ impl Options {
                 if self.mongo_version.is_empty() {
                     return Err(Error::MissingVersion);
                 }
-                self.download_url = mongobin::make_download_spec(&self.mongo_version)?.download_url();
+                self.download_url =
+                    mongobin::make_download_spec(&self.mongo_version)?.download_url();
             }
         }
 
-        if self.port == 0 {
-            if let Some(p) = env("MEMONGO_MONGOD_PORT") {
-                self.port = p
-                    .parse()
-                    .map_err(|e: std::num::ParseIntError| Error::InvalidPortEnv(e.to_string()))?;
-            }
+        if self.port == 0
+            && let Some(p) = env("MEMONGO_MONGOD_PORT")
+        {
+            self.port = p
+                .parse()
+                .map_err(|e: std::num::ParseIntError| Error::InvalidPortEnv(e.to_string()))?;
         }
-        if self.port == 0 {
+        let auto_port = self.port == 0;
+        if auto_port {
             self.port = get_free_port().map_err(Error::FreePort)?;
         }
 
         if self.startup_timeout.is_zero() {
-            self.startup_timeout = Duration::from_secs(10);
+            self.startup_timeout = DEFAULT_STARTUP_TIMEOUT;
         }
-        Ok(())
+        if self.download_timeout.is_zero() {
+            self.download_timeout = mongobin::DEFAULT_DOWNLOAD_TIMEOUT;
+        }
+        Ok(auto_port)
     }
 
     pub(crate) fn get_logger(&self) -> Logger {
@@ -100,7 +132,12 @@ impl Options {
             return Ok(bin.clone());
         }
         let cache = self.cache_path.as_deref().expect("filled by fill_defaults");
-        mongobin::get_or_download_mongod(&self.download_url, cache, &self.get_logger())
+        mongobin::get_or_download_mongod(
+            &self.download_url,
+            cache,
+            self.download_timeout,
+            &self.get_logger(),
+        )
     }
 }
 
@@ -119,7 +156,7 @@ fn default_cache_path() -> PathBuf {
     }
 }
 
-fn get_free_port() -> std::io::Result<u16> {
+pub(crate) fn get_free_port() -> std::io::Result<u16> {
     Ok(TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port())
 }
 
@@ -134,9 +171,14 @@ mod tests {
             mongod_bin: Some("/bin/true".into()),
             ..Default::default()
         };
-        o.fill_defaults().unwrap();
+        let auto_port = o.fill_defaults().unwrap();
         assert_ne!(o.port, 0);
+        assert_eq!(
+            auto_port,
+            env("MEMONGO_MONGOD_PORT").is_none_or(|p| p.parse::<u16>() == Ok(0))
+        );
         assert_eq!(o.startup_timeout, Duration::from_secs(10));
+        assert_eq!(o.download_timeout, Duration::from_secs(600));
     }
 
     #[test]

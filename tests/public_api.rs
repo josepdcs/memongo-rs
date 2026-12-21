@@ -68,6 +68,22 @@ fn start_without_any_source_fails() {
     assert!(matches!(err, Error::MissingVersion), "{err}");
 }
 
+// reqwest's blocking client panics when used on a thread that drives an
+// async runtime; start_with_options must shield callers from that.
+#[tokio::test]
+async fn can_be_called_from_an_async_test() {
+    let cache = tempfile::tempdir().unwrap();
+    let err = memongo::start_with_options(Options {
+        download_url: "http://127.0.0.1:9/mongodb-linux-x86_64-0.0.0.tgz".into(),
+        cache_path: Some(cache.path().into()),
+        log_level: LogLevel::Silent,
+        ..Default::default()
+    });
+    if std::env::var_os("MEMONGO_MONGOD_BIN").is_none() {
+        assert!(matches!(err, Err(Error::Download(_))), "{err:?}");
+    }
+}
+
 #[cfg(unix)]
 mod with_fake_mongod {
     use super::*;
@@ -76,7 +92,13 @@ mod with_fake_mongod {
     fn fake_mongod(script: &str) -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("mongod");
-        std::fs::write(&p, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::write(
+            &p,
+            format!(
+                "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo 'db version v6.0.4'; exit 0; }}\n{script}\n"
+            ),
+        )
+        .unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         (dir, p)
     }
