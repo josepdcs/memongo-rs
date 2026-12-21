@@ -25,6 +25,7 @@ const STARTUP_OUTPUT_LINES: usize = 20;
 /// A running MongoDB server. The server is stopped and its data removed when
 /// the value is dropped, or earlier by calling [`Server::stop`].
 #[derive(Debug)]
+#[must_use = "the server is stopped as soon as the `Server` is dropped"]
 pub struct Server {
     child: Option<Child>,
     watcher: Option<Child>,
@@ -40,10 +41,7 @@ pub struct Server {
 ///
 /// The `mongod` binary is downloaded and cached on first use.
 pub fn start(version: &str) -> Result<Server> {
-    start_with_options(Options {
-        mongo_version: version.to_string(),
-        ..Default::default()
-    })
+    Options::new(version).start()
 }
 
 // ephemeralForTest was removed in MongoDB 7.0.
@@ -183,7 +181,7 @@ fn launch(opts: &Options, bin_path: &Path, deadline: Instant, logger: &Logger) -
         "--port".into(),
         opts.port.to_string(),
     ];
-    if opts.should_use_replica {
+    if opts.replica_set {
         engine = "wiredTiger";
         args.extend(["--replSet".into(), REPLICA_SET_NAME.into()]);
     } else if wiredtiger_only(&opts.mongo_version) {
@@ -197,7 +195,7 @@ fn launch(opts: &Options, bin_path: &Path, deadline: Instant, logger: &Logger) -
     if opts.auth {
         args.push("--auth".into());
         // A keyfile is required when auth and a replica set are combined
-        if opts.should_use_replica {
+        if opts.replica_set {
             // Ephemeral test database: a fixed key is fine here. For real
             // deployments follow MongoDB's keyfile documentation.
             let path = db_dir.with_extension("keyfile");
@@ -258,7 +256,7 @@ fn launch(opts: &Options, bin_path: &Path, deadline: Instant, logger: &Logger) -
         startup.elapsed()
     ));
 
-    if opts.should_use_replica {
+    if opts.replica_set {
         init_replica_set_within(server.port, deadline, logger)?;
         server.replica_set = Some(REPLICA_SET_NAME.into());
         logger.debug("Started mongo replica");
@@ -631,12 +629,10 @@ mod tests {
         }
 
         fn opts(bin: PathBuf) -> Options {
-            Options {
-                mongod_bin: Some(bin),
-                log_level: LogLevel::Silent,
-                startup_timeout: Duration::from_secs(3),
-                ..Default::default()
-            }
+            Options::default()
+                .mongod_bin(bin)
+                .log_level(LogLevel::Silent)
+                .startup_timeout(Duration::from_secs(3))
         }
 
         #[test]

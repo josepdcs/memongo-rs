@@ -8,23 +8,34 @@ use crate::mongobin;
 
 /// Configuration options for a launched MongoDB binary.
 ///
+/// Build it with [`Options::new`] (or [`Options::default`]) and the builder
+/// methods, then call [`Options::start`]:
+///
 /// ```no_run
 /// use std::time::Duration;
 ///
-/// let server = memongo::start_with_options(memongo::Options {
-///     mongo_version: "8.0.4".into(),
-///     should_use_replica: true,
-///     startup_timeout: Duration::from_secs(30),
-///     ..Default::default()
-/// })?;
+/// let server = memongo::Options::new("8.0.4")
+///     .replica_set(true)
+///     .startup_timeout(Duration::from_secs(30))
+///     .start()?;
 /// # Ok::<(), memongo::Error>(())
 /// ```
+///
+/// The fields are public so they can be inspected or assigned, but the struct
+/// is `#[non_exhaustive]`: new options can be added without breaking your
+/// code, so it cannot be built with a struct literal.
+///
+/// ```compile_fail,E0639
+/// let opts = memongo::Options { port: 27017, ..Default::default() };
+/// ```
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+#[must_use = "Options do nothing until passed to `start` or `start_with_options`"]
 pub struct Options {
     /// Run as a single-node replica set (`rs0`) instead of standalone; needed
     /// for transactions and change streams. [`crate::start_with_options`]
     /// returns once the node is a writable primary.
-    pub should_use_replica: bool,
+    pub replica_set: bool,
 
     /// Port to run MongoDB on. 0 means a random (OS-assigned) free port, or
     /// `MEMONGO_MONGOD_PORT` if set.
@@ -41,7 +52,7 @@ pub struct Options {
 
     /// If given, mongod is downloaded from this URL instead of the
     /// auto-detected one (also `MEMONGO_DOWNLOAD_URL`).
-    pub download_url: String,
+    pub download_url: Option<String>,
 
     /// If given, this binary is run instead of downloading one (also
     /// `MEMONGO_MONGOD_BIN`).
@@ -56,7 +67,7 @@ pub struct Options {
     /// How long to wait for mongod to become ready, excluding download time.
     /// It covers detecting the version (when `mongo_version` is empty),
     /// starting mongod (including port collision retries) and, with
-    /// `should_use_replica`, initiating the replica set and electing a
+    /// `replica_set`, initiating the replica set and electing a
     /// primary. Zero means the default of 10 seconds.
     pub startup_timeout: Duration,
 
@@ -76,6 +87,84 @@ fn env(name: &str) -> Option<String> {
 }
 
 impl Options {
+    /// Options for MongoDB `version` (e.g. `"8.0.4"`); everything else uses
+    /// its default. Equivalent to `Options::default().mongo_version(version)`.
+    pub fn new(version: impl Into<String>) -> Self {
+        Self::default().mongo_version(version)
+    }
+
+    /// Starts a server with these options. Same as
+    /// [`start_with_options`](crate::start_with_options).
+    pub fn start(self) -> Result<crate::Server> {
+        crate::start_with_options(self)
+    }
+
+    /// Sets [`mongo_version`](Self::mongo_version).
+    pub fn mongo_version(mut self, version: impl Into<String>) -> Self {
+        self.mongo_version = version.into();
+        self
+    }
+
+    /// Sets [`replica_set`](Self::replica_set).
+    pub fn replica_set(mut self, enabled: bool) -> Self {
+        self.replica_set = enabled;
+        self
+    }
+
+    /// Sets [`port`](Self::port).
+    pub fn port(mut self, port: u16) -> Self {
+        self.port = port;
+        self
+    }
+
+    /// Sets [`cache_path`](Self::cache_path).
+    pub fn cache_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.cache_path = Some(path.into());
+        self
+    }
+
+    /// Sets [`download_url`](Self::download_url).
+    pub fn download_url(mut self, url: impl Into<String>) -> Self {
+        self.download_url = Some(url.into());
+        self
+    }
+
+    /// Sets [`mongod_bin`](Self::mongod_bin).
+    pub fn mongod_bin(mut self, path: impl Into<PathBuf>) -> Self {
+        self.mongod_bin = Some(path.into());
+        self
+    }
+
+    /// Sets [`logger`](Self::logger).
+    pub fn logger(mut self, logger: Logger) -> Self {
+        self.logger = Some(logger);
+        self
+    }
+
+    /// Sets [`log_level`](Self::log_level).
+    pub fn log_level(mut self, level: LogLevel) -> Self {
+        self.log_level = level;
+        self
+    }
+
+    /// Sets [`startup_timeout`](Self::startup_timeout).
+    pub fn startup_timeout(mut self, timeout: Duration) -> Self {
+        self.startup_timeout = timeout;
+        self
+    }
+
+    /// Sets [`download_timeout`](Self::download_timeout).
+    pub fn download_timeout(mut self, timeout: Duration) -> Self {
+        self.download_timeout = timeout;
+        self
+    }
+
+    /// Sets [`auth`](Self::auth).
+    pub fn auth(mut self, enabled: bool) -> Self {
+        self.auth = enabled;
+        self
+    }
+
     /// Resolves environment variables and defaults. Returns whether the port
     /// was picked automatically (and may therefore be retried on collision).
     pub(crate) fn fill_defaults(&mut self) -> Result<bool> {
@@ -88,16 +177,14 @@ impl Options {
                 self.cache_path = Some(default_cache_path());
             }
 
-            if self.download_url.is_empty() {
-                self.download_url = env("MEMONGO_DOWNLOAD_URL").unwrap_or_default();
-            }
-            if self.download_url.is_empty() {
-                if self.mongo_version.is_empty() {
-                    return Err(Error::MissingVersion);
-                }
-                self.download_url =
-                    mongobin::make_download_spec(&self.mongo_version)?.download_url();
-            }
+            self.download_url = match self.download_url.take().filter(|u| !u.is_empty()) {
+                Some(url) => Some(url),
+                None => match env("MEMONGO_DOWNLOAD_URL") {
+                    Some(url) => Some(url),
+                    None if self.mongo_version.is_empty() => return Err(Error::MissingVersion),
+                    None => Some(mongobin::make_download_spec(&self.mongo_version)?.download_url()),
+                },
+            };
         }
 
         if self.port == 0
@@ -132,12 +219,11 @@ impl Options {
             return Ok(bin.clone());
         }
         let cache = self.cache_path.as_deref().expect("filled by fill_defaults");
-        mongobin::get_or_download_mongod(
-            &self.download_url,
-            cache,
-            self.download_timeout,
-            &self.get_logger(),
-        )
+        let url = self
+            .download_url
+            .as_deref()
+            .expect("filled by fill_defaults");
+        mongobin::get_or_download_mongod(url, cache, self.download_timeout, &self.get_logger())
     }
 }
 
@@ -167,10 +253,7 @@ mod tests {
     #[test]
     fn requires_a_binary_source() {
         // mongod_bin set explicitly avoids env/download resolution
-        let mut o = Options {
-            mongod_bin: Some("/bin/true".into()),
-            ..Default::default()
-        };
+        let mut o = Options::default().mongod_bin("/bin/true");
         let auto_port = o.fill_defaults().unwrap();
         assert_ne!(o.port, 0);
         assert_eq!(
@@ -183,17 +266,62 @@ mod tests {
 
     #[test]
     fn explicit_download_url_skips_version() {
-        let mut o = Options {
-            download_url: "https://example.com/x.tgz".into(),
-            cache_path: Some("/tmp/cache".into()),
-            port: 1234,
-            ..Default::default()
-        };
+        let mut o = Options::default()
+            .download_url("https://example.com/x.tgz")
+            .cache_path("/tmp/cache")
+            .port(1234);
         if std::env::var_os("MEMONGO_MONGOD_BIN").is_none() {
             o.fill_defaults().unwrap();
             assert_eq!(o.port, 1234);
-            assert_eq!(o.download_url, "https://example.com/x.tgz");
+            assert_eq!(o.download_url.as_deref(), Some("https://example.com/x.tgz"));
         }
+    }
+
+    #[test]
+    fn builder_sets_every_field() {
+        let logger = Logger::new(LogLevel::Silent);
+        let o = Options::new("8.0.4")
+            .replica_set(true)
+            .port(4321)
+            .cache_path("/tmp/c")
+            .download_url("https://example.com/m.tgz")
+            .mongod_bin("/usr/bin/mongod")
+            .logger(logger)
+            .log_level(LogLevel::Warn)
+            .startup_timeout(Duration::from_secs(5))
+            .download_timeout(Duration::from_secs(50))
+            .auth(true);
+        assert_eq!(o.mongo_version, "8.0.4");
+        assert!(o.replica_set);
+        assert_eq!(o.port, 4321);
+        assert_eq!(o.cache_path.as_deref(), Some("/tmp/c".as_ref()));
+        assert_eq!(o.download_url.as_deref(), Some("https://example.com/m.tgz"));
+        assert_eq!(o.mongod_bin.as_deref(), Some("/usr/bin/mongod".as_ref()));
+        assert_eq!(o.logger.as_ref().map(Logger::level), Some(LogLevel::Silent));
+        assert_eq!(o.log_level, LogLevel::Warn);
+        assert_eq!(o.startup_timeout, Duration::from_secs(5));
+        assert_eq!(o.download_timeout, Duration::from_secs(50));
+        assert!(o.auth);
+    }
+
+    #[test]
+    fn new_only_sets_version() {
+        let o = Options::new("7.0.14");
+        assert_eq!(o.mongo_version, "7.0.14");
+        assert!(!o.replica_set && !o.auth);
+        assert_eq!(o.port, 0);
+        assert!(o.download_url.is_none() && o.mongod_bin.is_none());
+    }
+
+    #[test]
+    fn empty_download_url_counts_as_unset() {
+        if std::env::var_os("MEMONGO_MONGOD_BIN").is_some()
+            || std::env::var_os("MEMONGO_DOWNLOAD_URL").is_some()
+        {
+            return;
+        }
+        let mut o = Options::default().download_url("").cache_path("/tmp/cache");
+        assert!(matches!(o.fill_defaults(), Err(Error::MissingVersion)));
     }
 
     #[test]

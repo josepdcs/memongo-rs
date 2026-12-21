@@ -13,15 +13,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let logs = Arc::new(Mutex::new(Vec::<String>::new()));
     let sink = logs.clone();
 
-    let server = memongo::start_with_options(Options {
-        mongo_version: "7.0.14".into(),
-        should_use_replica: true,
-        startup_timeout: Duration::from_secs(30),
-        logger: Some(Logger::with_sink(LogLevel::Debug, move |l| {
+    let server = Options::new("7.0.14")
+        .replica_set(true)
+        .startup_timeout(Duration::from_secs(30))
+        .logger(Logger::with_sink(LogLevel::Debug, move |l| {
             sink.lock().unwrap().push(l.to_string())
-        })),
-        ..Default::default()
-    })?;
+        }))
+        .start()?;
 
     println!("listening on port {}", server.port());
     let client = Client::with_uri_str(server.uri_with_random_db())?;
