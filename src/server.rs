@@ -70,16 +70,19 @@ pub fn start_with_options(opts: Options) -> Result<Server> {
 }
 
 fn start_blocking(mut opts: Options) -> Result<Server> {
-    let auto_port = opts.port == 0 && std::env::var_os("MEMONGO_MONGOD_PORT").is_none();
-    opts.fill_defaults()?;
+    let auto_port = opts.fill_defaults()?;
     let logger = opts.get_logger();
     logger.info(format!("Starting MongoDB with options {opts:?}"));
 
     let bin_path = opts.get_or_download_bin_path()?;
     logger.debug(format!("Using binary {}", bin_path.display()));
 
+    // Everything after acquiring the binary shares the startup budget:
+    // version detection, every launch attempt and replica set setup.
+    let deadline = Instant::now() + opts.startup_timeout;
+
     if opts.mongo_version.is_empty() {
-        match detect_version(&bin_path) {
+        match detect_version(&bin_path, deadline) {
             Some(v) => {
                 logger.debug(format!("Detected mongod version {v}"));
                 opts.mongo_version = v;
@@ -93,7 +96,7 @@ fn start_blocking(mut opts: Options) -> Result<Server> {
 
     let mut attempt = 1;
     loop {
-        match launch(&opts, &bin_path, &logger) {
+        match launch(&opts, &bin_path, deadline, &logger) {
             Err(Error::Startup(msg))
                 if auto_port && is_addr_in_use(&msg) && attempt < PORT_ATTEMPTS =>
             {
@@ -109,8 +112,9 @@ fn start_blocking(mut opts: Options) -> Result<Server> {
     }
 }
 
-/// Runs `mongod --version` and extracts `x.y.z` from `db version vx.y.z`.
-fn detect_version(bin: &Path) -> Option<String> {
+/// Runs `mongod --version` and extracts `x.y.z` from `db version vx.y.z`,
+/// giving up at `deadline`.
+fn detect_version(bin: &Path, deadline: Instant) -> Option<String> {
     let mut child = Command::new(bin)
         .arg("--version")
         .stdin(Stdio::null())
@@ -118,18 +122,21 @@ fn detect_version(bin: &Path) -> Option<String> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while child.try_wait().ok()?.is_none() {
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    let mut out = String::new();
-    child.stdout.take()?.read_to_string(&mut out).ok()?;
-    parse_version_output(&out)
+
+    // Read on a helper thread: stdout may stay open after the process exits
+    // (e.g. a wrapper script leaving a background child behind).
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut out = String::new();
+        let _ = tx.send(stdout.read_to_string(&mut out).map(|_| out));
+    });
+    let out = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+
+    // Reap the process; kill it if it is still running (no-op otherwise).
+    let _ = child.kill();
+    let _ = child.wait();
+    parse_version_output(&out.ok()?.ok()?)
 }
 
 fn parse_version_output(out: &str) -> Option<String> {
@@ -142,7 +149,7 @@ fn is_addr_in_use(msg: &str) -> bool {
     msg.starts_with(ADDR_IN_USE)
 }
 
-fn launch(opts: &Options, bin_path: &Path, logger: &Logger) -> Result<Server> {
+fn launch(opts: &Options, bin_path: &Path, deadline: Instant, logger: &Logger) -> Result<Server> {
     // Even the ephemeralForTest engine needs a dbpath.
     let db_dir = tempfile::Builder::new()
         .prefix("memongo-")
@@ -218,10 +225,8 @@ fn launch(opts: &Options, bin_path: &Path, logger: &Logger) -> Result<Server> {
 
     logger.debug("Started watcher; waiting for mongod to report port number");
     let startup = Instant::now();
-    // A single budget covers mongod reporting its port and replica set setup.
-    let deadline = startup + opts.startup_timeout;
 
-    server.port = match rx.recv_timeout(opts.startup_timeout) {
+    server.port = match rx.recv_timeout(deadline.saturating_duration_since(startup)) {
         Ok(Startup::Port(p)) => p,
         Ok(Startup::Failed(msg)) => return Err(Error::Startup(msg)),
         Err(_) => return Err(Error::StartupTimeout),
@@ -716,6 +721,35 @@ mod tests {
             assert!(s.replica_set().is_none());
             s.stop();
             assert!(s.pid().is_none());
+        }
+
+        fn raw_script(dir: &Path, body: &str) -> PathBuf {
+            let p = dir.join("mongod");
+            fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        }
+
+        #[test]
+        fn version_probe_shares_startup_budget() {
+            for body in [
+                // Stalls on --version
+                "exec sleep 30",
+                // Exits, but a background child keeps stdout open
+                "[ \"$1\" = --version ] && { sleep 30 & echo 'db version v7.0.14'; exit 0; }\nexec sleep 30",
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut o = opts(raw_script(dir.path(), body));
+                o.startup_timeout = Duration::from_millis(500);
+                let start = Instant::now();
+                let r = start_with_options(o);
+                assert!(matches!(r, Err(Error::StartupTimeout)), "{body}: {r:?}");
+                assert!(
+                    start.elapsed() < Duration::from_secs(3),
+                    "{body}: {:?}",
+                    start.elapsed()
+                );
+            }
         }
 
         #[test]

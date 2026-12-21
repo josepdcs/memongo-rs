@@ -120,7 +120,7 @@ let server = memongo::start_with_options(Options {
 | `port` | Port to listen on; `0` picks a free one (retried if another process grabs it first). |
 | `auth` | Start with `--auth` (a keyfile is generated automatically when combined with a replica set). |
 | `logger` / `log_level` | Custom [`Logger`] sink and verbosity (`Debug`, `Info`, `Warn`, `Silent`). |
-| `startup_timeout` | How long to wait for mongod to become ready, including replica set initiation (download time excluded). Default 10 s. |
+| `startup_timeout` | How long to wait for mongod to become ready: version detection, startup and replica set initiation (download time excluded). Default 10 s. |
 | `download_timeout` | Maximum time to download the mongod tarball; it also fails after 60 s without receiving data. Default 10 min. |
 
 ### Custom logging
