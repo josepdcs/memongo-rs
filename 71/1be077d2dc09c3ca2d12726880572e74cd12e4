@@ -1,0 +1,27 @@
+CHANGELOG.md
+  s_f1e595d860562b::t_c5b78fba5ecc39 18-19
+README.md
+  s_f1e595d860562b::t_1156541360d74d 40,183-185
+examples/basic.rs
+  s_f1e595d860562b::t_7ae6b435b68f53 8
+src/lib.rs
+  s_f1e595d860562b::t_037d43c6fc7816 13
+src/mongobin/download_spec.rs
+  s_f1e595d860562b::t_cba973dfeba54e 83,85-89,92,138-143,153-158,170-184,196,236-241,246-248,255,279-288,290,292,300-309,311-313,315,325,338,349-351,355,357,359,361,370-372,374,376,378,380,391,393-394,586,599-771
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "711be077d2dc09c3ca2d12726880572e74cd12e4",
+  "prompts": {},
+  "sessions": {
+    "s_f1e595d860562b": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "bdef4468-09b6-4b20-b55a-2cb125ed2ed2",
+        "model": "claude-opus-5.5"
+      },
+      "human_author": "Josep Damià Carbonell Seguí <josepdcs@ext.inditex.com>"
+    }
+  }
+}
