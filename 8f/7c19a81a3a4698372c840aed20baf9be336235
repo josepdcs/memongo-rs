@@ -1,0 +1,14 @@
+.gitignore
+  h_6fe0b9ebd4972e 1-3,5-21
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "8f7c19a81a3a4698372c840aed20baf9be336235",
+  "prompts": {},
+  "humans": {
+    "h_6fe0b9ebd4972e": {
+      "author": "Josep Damià Carbonell Seguí <josepdcs@ext.inditex.com>"
+    }
+  }
+}
