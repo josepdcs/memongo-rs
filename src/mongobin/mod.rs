@@ -3,6 +3,7 @@
 //! Most users only need [`crate::start`]; these lower-level helpers are
 //! exposed to pre-download binaries (e.g. in a CI cache step) or to inspect
 //! which URL would be used on a given system.
+pub(crate) mod catalog;
 mod download_spec;
 mod get_or_download;
 

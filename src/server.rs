@@ -33,6 +33,7 @@ pub struct Server {
     logger: Logger,
     port: u16,
     replica_set: Option<String>,
+    version: Option<String>,
 }
 
 /// What [`Server::shutdown`] has to stop or remove.
@@ -178,7 +179,8 @@ pub(crate) fn start_blocking(mut opts: Options) -> Result<Server> {
     // version detection, every launch attempt and replica set setup.
     let deadline = Instant::now() + opts.startup_timeout;
 
-    if opts.mongo_version.is_empty() {
+    // Unknown, or partial (`"8.0"`) with a local binary or custom URL.
+    if !crate::mongobin::catalog::is_exact(&opts.mongo_version) {
         match detect_version(&bin_path, deadline) {
             Some(v) => {
                 logger.debug(format!("Detected mongod version {v}"));
@@ -327,6 +329,8 @@ fn launch(opts: &Options, bin_path: &Path, deadline: Instant, logger: &Logger) -
         logger: logger.clone(),
         port: opts.port,
         replica_set: None,
+        version: crate::mongobin::catalog::is_exact(&opts.mongo_version)
+            .then(|| opts.mongo_version.clone()),
     };
     let procs = server
         .procs
@@ -493,6 +497,14 @@ impl Server {
     /// `mongodb://localhost:1234/somerandomname`.
     pub fn uri_with_random_db(&self) -> String {
         format!("mongodb://localhost:{}/{}", self.port, random_database())
+    }
+
+    /// The exact MongoDB version running, e.g. `"8.0.4"`: the requested
+    /// one, the release a partial version (`"8.0"`, `"latest"`) resolved to,
+    /// or the version detected from a local binary. `None` if it could not
+    /// be detected.
+    pub fn version(&self) -> Option<&str> {
+        self.version.as_deref()
     }
 
     /// The replica set name (`"rs0"`) if the server runs as a replica set.
@@ -853,10 +865,10 @@ mod tests {
 
         #[test]
         fn storage_engine_follows_detected_version() {
-            for (out, engine) in [
-                ("db version v6.0.4", "ephemeralForTest"),
-                ("db version v7.0.14", "wiredTiger"),
-                ("garbage", "wiredTiger"),
+            for (out, engine, version) in [
+                ("db version v6.0.4", "ephemeralForTest", Some("6.0.4")),
+                ("db version v7.0.14", "wiredTiger", Some("7.0.14")),
+                ("garbage", "wiredTiger", None),
             ] {
                 let dir = tempfile::tempdir().unwrap();
                 let bin = fake_args_mongod(dir.path(), out);
@@ -866,7 +878,21 @@ mod tests {
                     args.contains(&format!("--storageEngine {engine}")),
                     "{out}: {args}"
                 );
+                assert_eq!(s.version(), version);
                 drop(s);
+            }
+        }
+
+        #[test]
+        fn partial_version_with_a_local_binary_is_detected() {
+            // No catalog lookup for a local binary: its actual version wins.
+            for partial in ["6.0", "6", "latest"] {
+                let dir = tempfile::tempdir().unwrap();
+                let bin = fake_args_mongod(dir.path(), "db version v6.0.4");
+                let s = start_with_options(opts(bin).mongo_version(partial)).unwrap();
+                assert_eq!(s.version(), Some("6.0.4"), "{partial}");
+                let args = fs::read_to_string(dir.path().join("args")).unwrap();
+                assert!(args.contains("--storageEngine ephemeralForTest"), "{args}");
             }
         }
 

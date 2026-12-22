@@ -7,7 +7,8 @@ use mongodb::bson::{Document, doc};
 use mongodb::sync::Client;
 
 fn a_test(n: i32) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let server = memongo::shared("7.0.14")?;
+    // A series: resolved once to the newest 8.0.x release for this system.
+    let server = memongo::shared("8.0")?;
     let client = Client::with_uri_str(server.uri_with_random_db())?;
     let db = client.default_database().expect("uri has a database");
     let coll = db.collection::<Document>("items");
@@ -15,7 +16,8 @@ fn a_test(n: i32) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Each test only sees its own data.
     assert_eq!(coll.count_documents(doc! {}).run()?, 1);
     println!(
-        "test {n}: mongod pid {:?}, database {}",
+        "test {n}: mongod {} (pid {:?}), database {}",
+        server.version().unwrap_or("?"),
         server.pid(),
         db.name()
     );

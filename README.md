@@ -14,8 +14,9 @@ This crate is a Rust port of [tryvium-travels/memongo](https://github.com/tryviu
 ## Why use it?
 
 - **Real MongoDB, not a mock.** Your tests exercise the actual server behaviour: queries, indexes, aggregations, transactions (with a replica set), authentication.
-- **Zero setup.** The right `mongod` build for your OS/arch/distro is downloaded on first use, verified against MongoDB's SHA-256 checksum and reused afterwards. Parallel tests share a single download.
-- **Isolated and clean.** Random free port, temporary data directory, automatic cleanup on drop — even if the test process is killed, a watcher process kills `mongod`.
+- **Zero setup.** The right `mongod` build for your OS/arch/distro is downloaded on first use, verified against MongoDB's SHA-256 checksum and reused afterwards. Parallel tests share a single download. Ask for an exact version (`"8.0.4"`) or just a series (`"8.0"`, `"latest"`).
+- **Isolated and clean.** Random free port, temporary data directory, automatic cleanup on drop — even if the test process is killed, a watcher process kills `mongod` and removes its data.
+- **Fast suites.** Share one server per test process with `memongo::shared` and give each test its own database.
 - **Fast.** Uses the in-memory `ephemeralForTest` engine on MongoDB < 7.0 (and `wiredTiger` on 7.0+ or replica sets).
 - **Works in CI.** Cache the download directory or point it at a pre-installed binary.
 
@@ -23,11 +24,15 @@ This crate is a Rust port of [tryvium-travels/memongo](https://github.com/tryviu
 
 ```toml
 [dev-dependencies]
-memongo = "0.2"
+memongo = "0.3"
 mongodb = { version = "3", features = ["sync"] }
 ```
 
-The API is **synchronous**, but it can be called from async tests too (e.g. `#[tokio::test]`): the blocking work runs on a dedicated thread. The minimum supported Rust version is **1.94.1** (required by the `mongodb` driver).
+The API is **synchronous**, but it can be called from async tests too (e.g. `#[tokio::test]`): the blocking work runs on a dedicated thread. Enable the `tokio` feature for an `.await`-able API that does not block the runtime (see [Async tests](#async-tests)). The minimum supported Rust version is **1.94.1** (required by the `mongodb` driver).
+
+| Feature | Default | Adds |
+| --- | --- | --- |
+| `tokio` | no | `start_async`, `start_with_options_async`, `shared_async`, `shared_with_options_async`, `Options::start_async` and `Options::start_shared_async`. |
 
 ## Quick start
 
@@ -55,8 +60,10 @@ fn inserts_and_reads_a_document() -> Result<(), Box<dyn std::error::Error>> {
 Runnable versions live in [`examples/`](examples):
 
 ```sh
-cargo run --example basic     # start, insert, read back
-cargo run --example options   # replica set + custom logger
+cargo run --example basic                    # start, insert, read back
+cargo run --example options                  # replica set + custom logger
+cargo run --example shared                   # one server shared by several tests
+cargo run --example async --features tokio   # async API + async driver
 ```
 
 ## Usage
@@ -65,9 +72,12 @@ cargo run --example options   # replica set + custom logger
 
 | Function | Description |
 | --- | --- |
-| `memongo::start(version)` | Starts MongoDB `version` (e.g. `"8.0.4"`) with default options. |
+| `memongo::start(version)` | Starts MongoDB `version` (e.g. `"8.0.4"`, `"8.0"` or `"latest"`, see [Versions](#versions)) with default options. |
 | `Options::new(version)…start()` | Starts with full control over the configuration (builder). |
 | `memongo::start_with_options(Options)` | Same as `Options::start`. |
+| `memongo::shared(version)` / `Options::start_shared()` | Returns a `&'static Server` shared by every test in the process, started on first use (see [Sharing a server](#sharing-a-server-between-tests)). |
+
+With the `tokio` feature, each of them has an `_async` variant.
 
 The returned `Server` exposes:
 
@@ -76,9 +86,24 @@ The returned `Server` exposes:
 | `port()` | The port mongod listens on. |
 | `uri()` | `mongodb://localhost:PORT` |
 | `uri_with_random_db()` | `mongodb://localhost:PORT/<random name>` — handy to isolate each test in its own database on a shared server. |
+| `version()` | The exact MongoDB version running (e.g. `Some("8.0.40")` when `"8.0"` was requested). |
 | `replica_set()` | `Some("rs0")` when started with `Options::replica_set(true)`. |
+| `is_running()` | Whether mongod is still running (`false` after `stop()` or if it crashed). |
 | `pid()` | Process id of `mongod` (`None` once stopped). |
 | `stop()` | Stops mongod and removes its data now. Safe to call repeatedly; also called on drop. |
+
+### Versions
+
+| Version | Meaning |
+| --- | --- |
+| `"8.0.4"` | Exactly that release. No network access other than the download. |
+| `"8.0"` | The newest 8.0.x release with a build for your OS, distro and architecture. |
+| `"8"` | The newest 8.x.y release with a build for your system. |
+| `"latest"` | The newest release with a build for your system. |
+
+Partial versions are resolved with [MongoDB's download catalog](https://downloads.mongodb.org/current.json). The small `current.json` (latest patch of every maintained series) is tried first, then `full.json` (every release) for older series. Catalogs are cached in the cache directory as compact indexes and revalidated once a day. When offline, the last cached catalog is used, or else the newest matching binary already in the cache. A resolution is done once per process, so every test sees the same version; `Server::version()` tells which one it is.
+
+Pin an exact version for fully reproducible test runs, and use a series to stay on the latest patch releases.
 
 ### Isolating tests
 
@@ -91,6 +116,26 @@ let db = client.default_database().expect("uri contains a database");
 ```
 
 `memongo::random_database()` returns just a random, valid database name.
+
+### Sharing a server between tests
+
+Starting mongod once per test is the safest option but slow for large suites. `memongo::shared` starts **one server per test process** on first use and returns it to every caller:
+
+```rust
+#[test]
+fn a_test() -> Result<(), Box<dyn std::error::Error>> {
+    let server = memongo::shared("8.0")?; // same server for every test
+    let client = mongodb::sync::Client::with_uri_str(server.uri_with_random_db())?;
+    let db = client.default_database().expect("uri contains a database");
+    // ...
+    Ok(())
+}
+```
+
+- Callers with the same configuration (version, replica set, auth, port, binary source and cache, including the environment variables they default to) share a server; a different configuration gets its own. The logger and timeouts are not part of it.
+- Concurrent callers wait for the first start and all get its result, error included; a later call retries. If mongod crashes, the next call starts a new one.
+- The server is never dropped: when the test process exits, a watcher process stops mongod and removes its data (within about a second).
+- With `cargo test`, the tests of each test binary share a server; with `cargo nextest`, every test runs in its own process and gets its own.
 
 ### Options
 
@@ -115,7 +160,7 @@ let server = Options::new("8.0.4")
 
 | Builder method | Meaning |
 | --- | --- |
-| `new(version)` / `mongo_version(version)` | Version to download if neither `download_url` nor `mongod_bin` is set. Also used to pick the storage engine; when empty it is detected by running `mongod --version`. |
+| `new(version)` / `mongo_version(version)` | Version to download if neither `download_url` nor `mongod_bin` is set: exact (`"8.0.4"`), a series (`"8.0"`, `"8"`) or `"latest"` (see [Versions](#versions)). Also used to pick the storage engine; when empty or partial with a local binary, it is detected by running `mongod --version`. |
 | `download_url(url)` | Download `mongod` from this URL instead of the auto-detected one. |
 | `mongod_bin(path)` | Use this local binary; nothing is downloaded. |
 | `cache_path(path)` | Where downloaded binaries are cached. |
@@ -144,15 +189,26 @@ let server = Options::new("7.0.14")
 
 ### Async tests
 
+The synchronous API works in async tests, but blocks the calling thread while mongod is downloaded and started. With the `tokio` feature, use the `_async` variants instead:
+
+```toml
+[dev-dependencies]
+memongo = { version = "0.3", features = ["tokio"] }
+```
+
 ```rust
 #[tokio::test]
 async fn works_in_async_tests() -> Result<(), Box<dyn std::error::Error>> {
-    let server = memongo::start("8.0.4")?;
+    let server = memongo::start_async("8.0").await?;
+    // or: memongo::Options::new("8.0").replica_set(true).start_async().await?
+    // or: memongo::shared_async("8.0").await?
     let client = mongodb::Client::with_uri_str(server.uri()).await?;
     // ...
     Ok(())
 }
 ```
+
+The blocking work runs on a dedicated thread, so it works on `current_thread` and multi-threaded runtimes alike. If the future is dropped before it completes, startup finishes in the background and the server is then stopped and cleaned up.
 
 ### Using a pre-installed or pre-downloaded mongod
 
@@ -176,13 +232,13 @@ All fallible functions return `memongo::Result<T>` with `memongo::Error`, e.g. `
 | `MEMONGO_DOWNLOAD_URL` | Download `mongod` from this URL. |
 | `MEMONGO_CACHE_PATH` | Cache directory for downloaded binaries. |
 | `MEMONGO_MONGOD_PORT` | Port to run on (when `Options::port` is `0`). |
-| `XDG_CACHE_HOME` | Fallback cache location (`$XDG_CACHE_HOME/memongo`); otherwise `~/.cache/memongo` (`~/Library/Caches/memongo` on macOS). |
+| `XDG_CACHE_HOME` | Fallback cache location (`$XDG_CACHE_HOME/memongo`); otherwise `~/.cache/memongo` (`~/Library/Caches/memongo` on macOS). The cache also holds the catalog indexes used to resolve partial versions. |
 
 The `mongod` source is resolved in this order: (1) `Options::mongod_bin`, (2) `MEMONGO_MONGOD_BIN`, (3) `Options::download_url`, (4) `MEMONGO_DOWNLOAD_URL`, (5) a URL derived from `Options::mongo_version`. Note that `MEMONGO_MONGOD_BIN`, when set, wins over an explicit `download_url` or `mongo_version`. Likewise, `Options::port` and `Options::cache_path` take precedence over `MEMONGO_MONGOD_PORT` and `MEMONGO_CACHE_PATH`.
 
 ## Supported platforms and versions
 
-- **MongoDB:** 3.2 and newer, including 8.0, 8.2, 8.3 and 9.0.
+- **MongoDB:** 3.2 and newer, including 8.0, 8.2, 8.3 and 9.0. Exact versions, series (`"8.0"`, `"9"`) and `"latest"` (see [Versions](#versions)).
 - **OS:** Linux (Ubuntu up to 26.04, Debian up to 13, RHEL/CentOS/Rocky/AlmaLinux/Oracle Linux up to 10, Amazon Linux up to 2023, SLES/openSUSE Leap up to 16) and macOS (Intel and Apple Silicon from 6.0).
 - For each distro release the newest compatible MongoDB build is chosen (e.g. MongoDB 7.0 on Ubuntu 24.04 uses the 22.04 build). Combinations MongoDB no longer ships (e.g. 9.0 on Ubuntu 20.04) fail with `UnsupportedSystem`. Derivatives such as Linux Mint, Pop!_OS, KDE neon or LMDE are mapped to their upstream release through `ID_LIKE`/`UBUNTU_CODENAME`/`DEBIAN_CODENAME`.
 - **Architectures:** x86_64 and aarch64/arm64 (where MongoDB ships builds).
@@ -232,8 +288,8 @@ Downloads are cached in `MEMONGO_CACHE_PATH`; persist that directory between run
 ## Development
 
 ```sh
-cargo test --lib              # unit tests
-cargo test --test public_api  # integration tests (fake mongod, no network)
+cargo test                    # unit and integration tests (fake mongod, no network)
+cargo test --all-features     # same, including the async API (`tokio` feature)
 cargo run --example basic     # real mongod download
 ```
 
