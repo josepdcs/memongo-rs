@@ -144,7 +144,9 @@ mod with_fake_mongod {
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
         async fn start_async_on_multi_thread_runtime() {
-            start_does_not_block_runtime().await;
+            // The test body runs on the `block_on` thread, not on the worker:
+            // spawn it so that it shares the only worker with the ticker.
+            tokio::spawn(start_does_not_block_runtime()).await.unwrap();
         }
 
         #[tokio::test(flavor = "current_thread")]

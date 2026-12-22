@@ -25,7 +25,15 @@
 //!
 //! The API is synchronous, and safe to call from async tests. Enable the
 //! `tokio` feature for awaitable versions that do not block the runtime:
-//! [`start_async`], [`start_with_options_async`] and [`Options::start_async`].
+// The async items only exist with the `tokio` feature: link to them only then.
+#![cfg_attr(
+    feature = "tokio",
+    doc = "[`start_async`], [`start_with_options_async`] and [`Options::start_async`]."
+)]
+#![cfg_attr(
+    not(feature = "tokio"),
+    doc = "`start_async`, `start_with_options_async` and `Options::start_async`."
+)]
 //!
 //! ```toml
 //! memongo = { version = "0.2", features = ["tokio"] }

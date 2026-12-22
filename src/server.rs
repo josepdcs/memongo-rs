@@ -72,7 +72,9 @@ fn wiredtiger_only(version: &str) -> bool {
 /// This call blocks while downloading and starting mongod. It may be called
 /// from inside an async runtime (e.g. a `#[tokio::test]`): the blocking work
 /// runs on a dedicated thread. With the `tokio` feature,
-/// [`start_with_options_async`] avoids blocking the caller altogether.
+#[cfg_attr(feature = "tokio", doc = "[`start_with_options_async`]")]
+#[cfg_attr(not(feature = "tokio"), doc = "`start_with_options_async`")]
+/// avoids blocking the caller altogether.
 pub fn start_with_options(opts: Options) -> Result<Server> {
     // The download and the replica set setup use blocking clients that would
     // panic if run on a thread driving an async runtime.
