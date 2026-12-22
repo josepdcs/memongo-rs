@@ -164,7 +164,9 @@ fn spawn_named<T: Send + 'static>(
         .expect("failed to spawn thread")
 }
 
-fn start_blocking(mut opts: Options) -> Result<Server> {
+/// Downloads and starts mongod on the calling thread, which must not be
+/// driving an async runtime (see [`start_with_options`]).
+pub(crate) fn start_blocking(mut opts: Options) -> Result<Server> {
     let auto_port = opts.fill_defaults()?;
     let logger = opts.get_logger();
     logger.info(format!("Starting MongoDB with options {opts:?}"));
@@ -334,19 +336,19 @@ fn launch(opts: &Options, bin_path: &Path, deadline: Instant, logger: &Logger) -
         child.map_err(|e| Error::Startup(format!("error running {}: {e}", bin_path.display())))?,
     );
 
-    let (tx, rx) = mpsc::channel();
-    spawn_stdout_handler(child.stdout.take().expect("piped"), logger.clone(), tx);
-    spawn_stderr_handler(child.stderr.take().expect("piped"), logger.clone());
-
-    logger.debug("Started mongod; starting watcher");
-
-    // The watcher kills mongod and removes its files if this process dies, so
-    // it isn't reparented under init and no data is left behind.
+    // Install the watcher first, before running any other code (the logger
+    // can block): it kills mongod and removes its files if this process
+    // dies, so mongod isn't reparented under init and no data is left behind.
     let mut cleanup: Vec<&Path> = procs.db_dir.iter().map(PathBuf::as_path).collect();
     cleanup.extend(procs.keyfile.as_deref());
     let (watcher, pipe) = monitor::run_monitor(child.id(), &cleanup)?;
     procs.watcher = Some(watcher);
     procs.watcher_pipe = Some(pipe);
+
+    let (tx, rx) = mpsc::channel();
+    spawn_stdout_handler(child.stdout.take().expect("piped"), logger.clone(), tx);
+    spawn_stderr_handler(child.stderr.take().expect("piped"), logger.clone());
+    logger.debug("Started mongod and its watcher");
 
     logger.debug("Started watcher; waiting for mongod to report port number");
     let startup = Instant::now();
@@ -499,13 +501,23 @@ impl Server {
     }
 
     /// Whether mongod is still running: `false` once [`stop`](Self::stop)
-    /// was called or if mongod exited on its own (e.g. it crashed).
+    /// was called or if mongod exited on its own (e.g. it crashed). In the
+    /// latter case its data directory is removed right away.
     pub fn is_running(&self) -> bool {
-        // `try_wait` also reaps mongod if it has exited.
-        self.procs()
-            .child
-            .as_mut()
-            .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+        let mut procs = self.procs();
+        let Some(child) = procs.child.as_mut() else {
+            return false;
+        };
+        if matches!(child.try_wait(), Ok(None)) {
+            return true;
+        }
+        // mongod exited and `try_wait` reaped it, so its PID may be reused:
+        // disarm the watcher, which would otherwise kill that PID when this
+        // process exits, and release everything else.
+        let dead = std::mem::take(&mut *procs);
+        drop(procs);
+        release(dead, None);
+        false
     }
 
     /// The OS process id of `mongod`, or `None` once stopped.
@@ -525,40 +537,51 @@ impl Server {
     /// [`stop`](Self::stop) through a shared reference, for shared servers
     /// that are never dropped.
     pub(crate) fn shutdown(&self) {
-        // Take everything, then release the lock before running the logger
+        // Take everything and release the lock before running the logger
         // (user code) and blocking on the processes.
-        let Processes {
-            child,
-            watcher,
-            watcher_pipe,
-            db_dir,
-            keyfile,
-        } = std::mem::take(&mut *self.procs());
-        if let Some(c) = &child {
+        let procs = std::mem::take(&mut *self.procs());
+        if let Some(c) = &procs.child {
             self.logger
                 .debug(format!("Stopping mongod (pid {})", c.id()));
         }
-        // Stop the watcher before closing its pipe, which would trigger it.
-        for (name, proc) in [("mongod", child), ("watcher", watcher)] {
-            if let Some(mut p) = proc {
-                if let Err(e) = p.kill() {
-                    self.logger
-                        .warn(format!("error stopping {name} process: {e}"));
-                }
-                // Always reap, even if kill failed because it already exited.
-                let _ = p.wait();
+        release(procs, Some(&self.logger));
+    }
+}
+
+/// Stops the watcher and mongod and removes the files. The watcher goes
+/// first: once mongod is reaped its PID may be reused, and the watcher must
+/// not be left able to signal it. Problems are logged to `logger`, if any.
+fn release(procs: Processes, logger: Option<&Logger>) {
+    let Processes {
+        child,
+        watcher,
+        watcher_pipe,
+        db_dir,
+        keyfile,
+    } = procs;
+    let warn = |msg: String| {
+        if let Some(l) = logger {
+            l.warn(msg);
+        }
+    };
+    for (name, proc) in [("watcher", watcher), ("mongod", child)] {
+        if let Some(mut p) = proc {
+            if let Err(e) = p.kill() {
+                warn(format!("error stopping {name} process: {e}"));
             }
+            // Always reap, even if kill failed because it already exited.
+            let _ = p.wait();
         }
-        drop(watcher_pipe);
-        if let Some(dir) = db_dir
-            && let Err(e) = fs::remove_dir_all(dir)
-        {
-            self.logger
-                .warn(format!("error removing data directory: {e}"));
-        }
-        if let Some(k) = keyfile {
-            let _ = fs::remove_file(k);
-        }
+    }
+    // Closing the pipe would trigger the watcher, which is gone by now.
+    drop(watcher_pipe);
+    if let Some(dir) = db_dir
+        && let Err(e) = fs::remove_dir_all(dir)
+    {
+        warn(format!("error removing data directory: {e}"));
+    }
+    if let Some(k) = keyfile {
+        let _ = fs::remove_file(k);
     }
 }
 
@@ -881,11 +904,29 @@ mod tests {
                 fake_mongod("echo 'waiting for connections on port 4141'; sleep 0.3; exit 0");
             let s = start_with_options(opts(bin)).unwrap();
             assert!(s.is_running());
+            let (watcher_pid, db_dir) = {
+                let p = s.procs();
+                (p.watcher.as_ref().unwrap().id(), p.db_dir.clone().unwrap())
+            };
             let deadline = Instant::now() + Duration::from_secs(5);
             while s.is_running() && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(20));
             }
             assert!(!s.is_running(), "exit was not detected");
+            // Detecting the exit reaps mongod, so its PID may be reused: the
+            // watcher must be gone (it would kill that PID at process exit),
+            // and the data directory released.
+            let alive = |pid: u32| {
+                Command::new("kill")
+                    .args(["-0", &pid.to_string()])
+                    .stderr(Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success()
+            };
+            assert!(!alive(watcher_pid), "watcher still armed");
+            assert!(!db_dir.exists());
+            assert_eq!(s.pid(), None);
 
             let (_d, bin) =
                 fake_mongod("echo 'waiting for connections on port 4142'; exec sleep 30");

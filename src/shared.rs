@@ -143,14 +143,34 @@ struct Slot {
 }
 
 impl Slot {
+    fn phase(&self) -> MutexGuard<'_, Phase> {
+        self.phase.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn next(&self) -> Next {
-        let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
-        let crashed = match &*phase {
-            Phase::Ready(server) if server.is_running() => return Next::Return(server),
-            Phase::Ready(server) => Some(*server),
-            Phase::Starting(attempt) => return Next::Wait(attempt.clone()),
-            Phase::Idle | Phase::Failed => None,
-        };
+        loop {
+            let ready = {
+                let mut phase = self.phase();
+                match &*phase {
+                    Phase::Ready(server) => *server,
+                    Phase::Starting(attempt) => return Next::Wait(attempt.clone()),
+                    Phase::Idle | Phase::Failed => return self.begin(&mut phase, None),
+                }
+            };
+            // Checked without the lock: it can block, releasing the files of
+            // a mongod that exited.
+            if ready.is_running() {
+                return Next::Return(ready);
+            }
+            let mut phase = self.phase();
+            // Unless another caller got here first, replace it.
+            if matches!(&*phase, Phase::Ready(s) if std::ptr::eq(*s, ready)) {
+                return self.begin(&mut phase, Some(ready));
+            }
+        }
+    }
+
+    fn begin(&self, phase: &mut Phase, crashed: Option<&'static Server>) -> Next {
         let attempt = Attempt::new();
         *phase = Phase::Starting(attempt.clone());
         Next::Start { attempt, crashed }
@@ -159,16 +179,23 @@ impl Slot {
     /// Publishes the outcome: first to the slot, so that later callers see
     /// it, then to the attempt's waiters.
     fn finish(&self, attempt: &Attempt, outcome: &Outcome) {
-        *self.phase.lock().unwrap_or_else(PoisonError::into_inner) = match outcome {
+        *self.phase() = match outcome {
             Ok(server) => Phase::Ready(server),
             Err(_) => Phase::Failed,
         };
         attempt.complete(outcome);
     }
 
-    /// Runs `attempt`. A shared server is never dropped: the watcher stops
-    /// mongod and removes its data when the process exits.
-    fn run(&self, attempt: &Attempt, crashed: Option<&'static Server>, opts: Options) -> Outcome {
+    /// Runs `attempt` with `start` (see [`Starter`]). A shared server is
+    /// never dropped: the watcher stops mongod and removes its data when the
+    /// process exits.
+    fn run(
+        &self,
+        attempt: &Attempt,
+        crashed: Option<&'static Server>,
+        opts: Options,
+        start: Starter,
+    ) -> Outcome {
         // Waiters must not wait forever if startup panics.
         struct OnPanic<'a>(&'a Slot, &'a Attempt);
         impl Drop for OnPanic<'_> {
@@ -179,34 +206,51 @@ impl Slot {
                 }
             }
         }
-        let _on_panic = OnPanic(self, attempt);
+        let on_panic = OnPanic(self, attempt);
 
+        let logger = opts.get_logger();
         let crashed_pid = crashed.and_then(Server::pid);
-        // Reap the dead mongod, stop its watcher and remove its files; the
-        // `&'static` reference itself stays valid.
+        // Stop its watcher and remove its files (if `is_running` has not done
+        // so already); the `&'static` reference itself stays valid.
         if let Some(old) = crashed {
             old.shutdown();
         }
-        let logger = opts.get_logger();
-        let outcome = opts.start().map(|server| &*Box::leak(Box::new(server)));
+        let outcome = start(opts).map(|server| &*Box::leak(Box::new(server)));
         self.finish(attempt, &outcome);
+        // Published: a panic from here on (e.g. in a custom logger) must not
+        // overwrite the outcome.
+        std::mem::forget(on_panic);
+
         if crashed.is_some() {
-            let pid = crashed_pid.map_or_else(String::new, |p| format!(" (pid {p})"));
-            logger.warn(format!(
-                "the shared mongod{pid} exited unexpectedly and was replaced"
-            ));
+            let what = crashed_pid.map_or_else(
+                || "the shared mongod".into(),
+                |p| format!("the shared mongod (pid {p})"),
+            );
+            match &outcome {
+                Ok(_) => logger.warn(format!("{what} exited unexpectedly and was replaced")),
+                Err(e) => logger.warn(format!(
+                    "{what} exited unexpectedly and starting a replacement failed: {e}"
+                )),
+            }
         }
         outcome
     }
 }
 
+/// Starts the server: [`start_with_options`](crate::start_with_options) for
+/// synchronous callers, which may be on an async runtime's thread, or
+/// directly on the dedicated startup thread of async callers.
+type Starter = fn(Options) -> Result<Server>;
+
 static SLOTS: LazyLock<Mutex<HashMap<Key, &'static Slot>>> = LazyLock::new(Default::default);
 
 fn slot_for(opts: &Options) -> &'static Slot {
+    // Resolving the key may read files: do it before taking the global lock.
+    let key = Key::new(opts, &options::env);
     SLOTS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .entry(Key::new(opts, &options::env))
+        .entry(key)
         .or_insert_with(|| {
             Box::leak(Box::new(Slot {
                 phase: Mutex::new(Phase::Idle),
@@ -255,7 +299,9 @@ pub fn shared_with_options(opts: Options) -> Result<&'static Server> {
     match slot.next() {
         Next::Return(server) => Ok(server),
         Next::Wait(attempt) => attempt.wait(),
-        Next::Start { attempt, crashed } => slot.run(&attempt, crashed, opts),
+        Next::Start { attempt, crashed } => {
+            slot.run(&attempt, crashed, opts, crate::start_with_options)
+        }
     }
 }
 
@@ -284,7 +330,11 @@ pub async fn shared_with_options_async(opts: Options) -> Result<&'static Server>
             // dropped meanwhile.
             let spawned = thread::Builder::new()
                 .name("memongo-shared".into())
-                .spawn(move || slot.run(&running, crashed, opts).map(|_| ()));
+                // Already off the runtime: start mongod on this very thread.
+                .spawn(move || {
+                    let start = crate::server::start_blocking;
+                    slot.run(&running, crashed, opts, start).map(|_| ())
+                });
             if let Err(e) = spawned {
                 slot.finish(&attempt, &Err(e.into()));
             }
@@ -307,6 +357,34 @@ mod tests {
         Key::new(o, &move |name| {
             env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
         })
+    }
+
+    #[test]
+    fn concurrent_waiters_share_one_failed_attempt() {
+        let slot = Slot {
+            phase: Mutex::new(Phase::Idle),
+        };
+        let Next::Start { attempt, .. } = slot.next() else {
+            panic!("expected to start an attempt")
+        };
+        // Eight callers join the in-flight attempt...
+        let waiters: Vec<_> = (0..8)
+            .map(|_| match slot.next() {
+                Next::Wait(a) => {
+                    assert!(Arc::ptr_eq(&a, &attempt));
+                    thread::spawn(move || a.wait().map(|_| ()))
+                }
+                _ => panic!("expected to wait for the in-flight attempt"),
+            })
+            .collect();
+        slot.finish(&attempt, &Err(Error::Startup("boom".into())));
+        // ...and all get its error, without starting attempts of their own.
+        for w in waiters {
+            let err = w.join().unwrap().unwrap_err();
+            assert_eq!(err.to_string(), "mongod startup failed: boom");
+        }
+        // A caller arriving after the failure retries.
+        assert!(matches!(slot.next(), Next::Start { .. }));
     }
 
     #[test]

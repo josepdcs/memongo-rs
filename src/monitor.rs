@@ -6,9 +6,11 @@ use crate::error::{Error, Result};
 
 /// Waits for EOF on stdin, kills mongod (`$1`), waits briefly for it to go
 /// away and removes the remaining arguments (data directory, keyfile).
-/// Paths are passed as arguments, never interpolated.
+/// Paths are passed as arguments, never interpolated. Only shell built-ins
+/// wait for EOF, so no helper process can be orphaned when the watcher is
+/// killed.
 const MONITOR_SCRIPT: &str = r#"
-cat >/dev/null
+while read -r _; do :; done
 kill -9 "$1" 2>/dev/null
 i=0
 while kill -0 "$1" 2>/dev/null && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
@@ -91,6 +93,23 @@ mod tests {
         let (mut watcher, _pipe) = run_monitor(child.id(), &[dir.path()]).unwrap();
         std::thread::sleep(Duration::from_millis(500));
         assert!(child.try_wait().unwrap().is_none() && dir.path().exists());
+        let _ = watcher.kill();
+        let _ = watcher.wait();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn waits_without_helper_processes() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let (mut watcher, _pipe) = run_monitor(child.id(), &[]).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        // Killing the watcher must not orphan anything (e.g. a `cat`).
+        let out = Command::new("pgrep")
+            .args(["-P", &watcher.id().to_string()])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "");
         let _ = watcher.kill();
         let _ = watcher.wait();
         let _ = child.kill();

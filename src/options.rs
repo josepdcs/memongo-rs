@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::net::TcpListener;
 use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::error::{Error, Result};
@@ -237,7 +239,7 @@ impl Options {
                 None => match env("MEMONGO_DOWNLOAD_URL") {
                     Some(url) => Some(url),
                     None if self.mongo_version.is_empty() => return Err(Error::MissingVersion),
-                    None => Some(mongobin::make_download_spec(&self.mongo_version)?.download_url()),
+                    None => Some(derived_download_url(&self.mongo_version)?),
                 },
             };
         }
@@ -284,6 +286,26 @@ fn default_cache_path(env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
     } else {
         home.join(".cache").join("memongo")
     }
+}
+
+/// The download URL for `version` on this host, cached: deriving it reads
+/// `/etc/os-release`, which does not change while the process runs, and
+/// shared-server lookups resolve it on every call.
+fn derived_download_url(version: &str) -> Result<String> {
+    static CACHE: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
+    if let Some(url) = CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(version)
+    {
+        return Ok(url.clone());
+    }
+    let url = mongobin::make_download_spec(version)?.download_url();
+    CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(version.to_string(), url.clone());
+    Ok(url)
 }
 
 pub(crate) fn get_free_port() -> std::io::Result<u16> {

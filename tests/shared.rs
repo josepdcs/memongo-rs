@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use memongo::{Error, LogLevel, Options};
+use std::sync::{Arc, Mutex};
+
+use memongo::{Error, LogLevel, Logger, Options};
 
 /// A fake mongod that appends `<pid> <dbpath>` to `<dir>/started` every time
 /// it is launched, then runs `script`. `$DIR` holds `<dir>`; paths are never
@@ -126,7 +128,7 @@ fn failed_start_is_retried() {
 }
 
 #[test]
-fn concurrent_callers_share_a_failed_attempt() {
+fn concurrent_callers_get_the_failure() {
     let dir = tempfile::tempdir().unwrap();
     let bin = fake_mongod(
         dir.path(),
@@ -147,11 +149,14 @@ fn concurrent_callers_share_a_failed_attempt() {
             "{r:?}"
         );
     }
-    // One attempt for all of them, not eight in a row...
-    assert_eq!(launches(dir.path()).len(), 1);
-    // ...and a later call tries again.
+    // Whether a caller joins the in-flight attempt depends on scheduling;
+    // that callers share one attempt is tested deterministically in
+    // `shared::tests::concurrent_waiters_share_one_failed_attempt`.
+    let before = launches(dir.path()).len();
+    assert!((1..=8).contains(&before), "{before}");
+    // A later call tries again.
     assert!(opts(bin).start_shared().is_err());
-    assert_eq!(launches(dir.path()).len(), 2);
+    assert_eq!(launches(dir.path()).len(), before + 1);
 }
 
 #[test]
@@ -183,6 +188,76 @@ fn a_crashed_server_is_replaced() {
     assert!(!alive(old_pid), "crashed mongod {old_pid} was not reaped");
     assert!(!old_db.exists(), "{} was left behind", old_db.display());
     assert_eq!(first.pid(), None);
+}
+
+/// A fake mongod whose first launch crashes right after becoming ready and
+/// whose later launches run `then`.
+fn crashing_once(dir: &Path, then: &str) -> PathBuf {
+    fake_mongod(
+        dir,
+        &format!(
+            "if [ ! -e \"$DIR/crashed\" ]; then touch \"$DIR/crashed\"; \
+             echo 'waiting for connections on port 5109'; sleep 0.3; exit 1; fi\n{then}"
+        ),
+    )
+}
+
+fn warnings() -> (Logger, Arc<Mutex<Vec<String>>>) {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let sink = lines.clone();
+    let logger = Logger::with_sink(LogLevel::Warn, move |l| {
+        sink.lock().unwrap().push(l.to_string())
+    });
+    (logger, lines)
+}
+
+#[test]
+fn a_failed_replacement_is_reported_as_such() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = crashing_once(dir.path(), "echo 'shutting down with code:1'; exit 1");
+    let (logger, lines) = warnings();
+    let first = opts(bin.clone())
+        .logger(logger.clone())
+        .start_shared()
+        .unwrap();
+    assert!(wait_until(|| !first.is_running()));
+
+    assert!(opts(bin).logger(logger).start_shared().is_err());
+    let lines = lines.lock().unwrap();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("starting a replacement failed")),
+        "{lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|l| l.contains("was replaced")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn a_panicking_logger_does_not_undo_a_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = crashing_once(dir.path(), &ready_on(5110));
+    let logger = Logger::with_sink(LogLevel::Warn, |l| {
+        assert!(!l.contains("was replaced"), "logger panics");
+    });
+    let first = opts(bin.clone())
+        .logger(logger.clone())
+        .start_shared()
+        .unwrap();
+    assert!(wait_until(|| !first.is_running()));
+
+    // The replacement starts, then the logger panics while reporting it.
+    let o = opts(bin.clone()).logger(logger);
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| o.start_shared())).is_err());
+
+    // The published replacement is still the shared server.
+    let second = opts(bin).start_shared().unwrap();
+    assert_eq!(second.port(), 5110);
+    assert!(second.is_running());
+    assert_eq!(launches(dir.path()).len(), 2);
 }
 
 const CHILD_ENV: &str = "MEMONGO_SHARED_TEST_BIN";
@@ -245,7 +320,8 @@ async fn child_process_counts_startup_threads() {
         std::fs::read_dir("/proc/self/task")
             .unwrap()
             .filter_map(|t| std::fs::read_to_string(t.ok()?.path().join("comm")).ok())
-            .filter(|name| name.trim() == "memongo-shared")
+            // `memongo-start` would be a second, redundant startup thread.
+            .filter(|name| matches!(name.trim(), "memongo-shared" | "memongo-start"))
             .count()
     }
 
