@@ -2,15 +2,20 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
 use crate::error::{Error, Result};
 use crate::options::{self, Options};
 use crate::server::Server;
 
-/// The options that define which server is shared. Logging and timeouts do
-/// not change the resulting server, so they are not part of the key.
+/// The options that define which server is shared, after resolving the
+/// environment variables and defaults they fall back to (see
+/// [`Options::resolve`]): e.g. the default port with
+/// `MEMONGO_MONGOD_PORT=27017` and an explicit `.port(27017)` share a server.
+/// Logging and timeouts do not change the resulting server, so they are not
+/// part of the key. Port 0 still means "any free port"; the caller that
+/// starts the server picks it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Key {
     mongo_version: String,
@@ -23,143 +28,175 @@ struct Key {
 }
 
 impl Key {
-    /// Resolves the environment variables `Options` falls back to, so that
-    /// e.g. the default port with `MEMONGO_MONGOD_PORT=27017` and an explicit
-    /// `.port(27017)` share a server. Port 0 still means "any free port"; the
-    /// caller that starts the server picks it.
-    fn new(o: &Options, env: impl Fn(&str) -> Option<String>) -> Key {
-        let mongod_bin = o
-            .mongod_bin
-            .clone()
-            .or_else(|| env("MEMONGO_MONGOD_BIN").map(PathBuf::from));
+    fn new(o: &Options, env: &dyn Fn(&str) -> Option<String>) -> Key {
+        let mut r = o.clone();
+        // A resolution error (e.g. no version) is reported when starting;
+        // key by whatever could be resolved.
+        let _ = r.resolve(env);
         // The download source and cache only matter without a local binary.
-        let (download_url, cache_path) = if mongod_bin.is_some() {
-            (None, None)
-        } else {
-            (
-                o.download_url
-                    .clone()
-                    .filter(|u| !u.is_empty())
-                    .or_else(|| env("MEMONGO_DOWNLOAD_URL")),
-                o.cache_path
-                    .clone()
-                    .or_else(|| env("MEMONGO_CACHE_PATH").map(PathBuf::from)),
-            )
-        };
-        let port = match o.port {
-            0 => env("MEMONGO_MONGOD_PORT")
-                .and_then(|p| p.parse().ok())
-                .unwrap_or(0),
-            p => p,
-        };
+        let local = r.mongod_bin.is_some();
         Key {
-            mongo_version: o.mongo_version.clone(),
-            replica_set: o.replica_set,
-            auth: o.auth,
-            port,
-            cache_path,
-            download_url,
-            mongod_bin,
+            mongo_version: r.mongo_version,
+            replica_set: r.replica_set,
+            auth: r.auth,
+            port: r.port,
+            cache_path: r.cache_path.filter(|_| !local),
+            download_url: r.download_url.filter(|_| !local),
+            mongod_bin: r.mongod_bin,
+        }
+    }
+}
+
+type Outcome = Result<&'static Server>;
+
+fn duplicate(outcome: &Outcome) -> Outcome {
+    match outcome {
+        Ok(server) => Ok(*server),
+        Err(e) => Err(e.duplicate()),
+    }
+}
+
+/// One attempt to start a shared server. Its waiters hold on to it, so a
+/// later attempt can never change the outcome they receive.
+struct Attempt {
+    outcome: Mutex<Option<Outcome>>,
+    done: Condvar,
+    #[cfg(feature = "tokio")]
+    notify: tokio::sync::Notify,
+}
+
+impl Attempt {
+    fn new() -> Arc<Self> {
+        Arc::new(Attempt {
+            outcome: Mutex::new(None),
+            done: Condvar::new(),
+            #[cfg(feature = "tokio")]
+            notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<Outcome>> {
+        self.outcome.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn complete(&self, outcome: &Outcome) {
+        *self.lock() = Some(duplicate(outcome));
+        self.done.notify_all();
+        #[cfg(feature = "tokio")]
+        self.notify.notify_waiters();
+    }
+
+    fn wait(&self) -> Outcome {
+        let mut outcome = self.lock();
+        loop {
+            if let Some(o) = &*outcome {
+                return duplicate(o);
+            }
+            outcome = self
+                .done
+                .wait(outcome)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    #[cfg(feature = "tokio")]
+    async fn wait_async(&self) -> Outcome {
+        loop {
+            let mut notified = std::pin::pin!(self.notify.notified());
+            {
+                let outcome = self.lock();
+                if let Some(o) = &*outcome {
+                    return duplicate(o);
+                }
+                // Register before releasing the lock so no wake-up is missed.
+                notified.as_mut().enable();
+            }
+            notified.await;
         }
     }
 }
 
 enum Phase {
     Idle,
-    Starting,
+    Starting(Arc<Attempt>),
     Ready(&'static Server),
-    Failed(Error),
+    /// The last attempt failed; the next caller retries.
+    Failed,
 }
 
-struct State {
-    /// Incremented by every start attempt.
-    attempt: u64,
-    phase: Phase,
-}
-
-/// What a caller does next, decided while holding the slot lock.
+/// What a caller does next.
 enum Next {
-    Return(Result<&'static Server>),
-    /// Wait for the given in-flight attempt.
-    Wait(u64),
-    /// This caller runs the new attempt (`State::attempt`).
-    Start,
+    Return(&'static Server),
+    Wait(Arc<Attempt>),
+    /// Run `attempt`, first releasing a shared server that exited.
+    Start {
+        attempt: Arc<Attempt>,
+        crashed: Option<&'static Server>,
+    },
 }
 
-/// One shared server (or the attempt to start it) for one configuration.
+/// The shared server (or the attempt to start it) for one configuration.
+/// Its lock is only held to decide what to do, never while running user
+/// code (the logger) or blocking.
 struct Slot {
-    state: Mutex<State>,
-    changed: Condvar,
-    #[cfg(feature = "tokio")]
-    notify: tokio::sync::Notify,
+    phase: Mutex<Phase>,
 }
 
 impl Slot {
-    fn new() -> Self {
-        Slot {
-            state: Mutex::new(State {
-                attempt: 0,
-                phase: Phase::Idle,
-            }),
-            changed: Condvar::new(),
-            #[cfg(feature = "tokio")]
-            notify: tokio::sync::Notify::new(),
-        }
-    }
-
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// `waited_for` is the attempt this caller has been waiting for, if any:
-    /// if it failed, its error is returned rather than starting yet another
-    /// attempt. Callers arriving after a failure retry.
-    fn next(state: &mut State, waited_for: Option<u64>, opts: &Options) -> Next {
-        match &state.phase {
-            Phase::Ready(server) if server.is_running() => return Next::Return(Ok(server)),
-            Phase::Ready(_) => opts
-                .get_logger()
-                .warn("the shared mongod exited unexpectedly; starting a new one"),
-            Phase::Starting => return Next::Wait(state.attempt),
-            Phase::Failed(e) if waited_for == Some(state.attempt) => {
-                return Next::Return(Err(e.duplicate()));
-            }
-            Phase::Idle | Phase::Failed(_) => {}
-        }
-        state.attempt += 1;
-        state.phase = Phase::Starting;
-        Next::Start
-    }
-
-    /// Publishes the outcome of the current attempt and wakes all waiters.
-    fn finish(&self, result: &Result<&'static Server>) {
-        self.lock().phase = match result {
-            Ok(server) => Phase::Ready(server),
-            Err(e) => Phase::Failed(e.duplicate()),
+    fn next(&self) -> Next {
+        let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
+        let crashed = match &*phase {
+            Phase::Ready(server) if server.is_running() => return Next::Return(server),
+            Phase::Ready(server) => Some(*server),
+            Phase::Starting(attempt) => return Next::Wait(attempt.clone()),
+            Phase::Idle | Phase::Failed => None,
         };
-        self.changed.notify_all();
-        #[cfg(feature = "tokio")]
-        self.notify.notify_waiters();
+        let attempt = Attempt::new();
+        *phase = Phase::Starting(attempt.clone());
+        Next::Start { attempt, crashed }
     }
 
-    /// Starts the server. A shared server is never dropped: the watcher stops
+    /// Publishes the outcome: first to the slot, so that later callers see
+    /// it, then to the attempt's waiters.
+    fn finish(&self, attempt: &Attempt, outcome: &Outcome) {
+        *self.phase.lock().unwrap_or_else(PoisonError::into_inner) = match outcome {
+            Ok(server) => Phase::Ready(server),
+            Err(_) => Phase::Failed,
+        };
+        attempt.complete(outcome);
+    }
+
+    /// Runs `attempt`. A shared server is never dropped: the watcher stops
     /// mongod and removes its data when the process exits.
-    fn run_attempt(&self, opts: Options) -> Result<&'static Server> {
+    fn run(&self, attempt: &Attempt, crashed: Option<&'static Server>, opts: Options) -> Outcome {
         // Waiters must not wait forever if startup panics.
-        struct OnPanic<'a>(&'a Slot);
+        struct OnPanic<'a>(&'a Slot, &'a Attempt);
         impl Drop for OnPanic<'_> {
             fn drop(&mut self) {
                 if thread::panicking() {
-                    self.0.finish(&Err(Error::Startup(
-                        "starting the shared mongod panicked".into(),
-                    )));
+                    let err = Error::Startup("starting the shared mongod panicked".into());
+                    self.0.finish(self.1, &Err(err));
                 }
             }
         }
-        let _on_panic = OnPanic(self);
-        let result = opts.start().map(|server| &*Box::leak(Box::new(server)));
-        self.finish(&result);
-        result
+        let _on_panic = OnPanic(self, attempt);
+
+        let crashed_pid = crashed.and_then(Server::pid);
+        // Reap the dead mongod, stop its watcher and remove its files; the
+        // `&'static` reference itself stays valid.
+        if let Some(old) = crashed {
+            old.shutdown();
+        }
+        let logger = opts.get_logger();
+        let outcome = opts.start().map(|server| &*Box::leak(Box::new(server)));
+        self.finish(attempt, &outcome);
+        if crashed.is_some() {
+            let pid = crashed_pid.map_or_else(String::new, |p| format!(" (pid {p})"));
+            logger.warn(format!(
+                "the shared mongod{pid} exited unexpectedly and was replaced"
+            ));
+        }
+        outcome
     }
 }
 
@@ -169,8 +206,12 @@ fn slot_for(opts: &Options) -> &'static Slot {
     SLOTS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .entry(Key::new(opts, options::env))
-        .or_insert_with(|| Box::leak(Box::new(Slot::new())))
+        .entry(Key::new(opts, &options::env))
+        .or_insert_with(|| {
+            Box::leak(Box::new(Slot {
+                phase: Mutex::new(Phase::Idle),
+            }))
+        })
 }
 
 /// Returns a server for MongoDB `version` (e.g. `"8.0.4"`) shared by every
@@ -211,23 +252,10 @@ pub fn shared(version: &str) -> Result<&'static Server> {
 /// unexpectedly, the next call starts a new server.
 pub fn shared_with_options(opts: Options) -> Result<&'static Server> {
     let slot = slot_for(&opts);
-    let mut waited_for = None;
-    let mut state = slot.lock();
-    loop {
-        match Slot::next(&mut state, waited_for, &opts) {
-            Next::Return(result) => return result,
-            Next::Wait(attempt) => {
-                waited_for = Some(attempt);
-                state = slot
-                    .changed
-                    .wait(state)
-                    .unwrap_or_else(PoisonError::into_inner);
-            }
-            Next::Start => {
-                drop(state);
-                return slot.run_attempt(opts);
-            }
-        }
+    match slot.next() {
+        Next::Return(server) => Ok(server),
+        Next::Wait(attempt) => attempt.wait(),
+        Next::Start { attempt, crashed } => slot.run(&attempt, crashed, opts),
     }
 }
 
@@ -247,33 +275,21 @@ pub async fn shared_async(version: &str) -> Result<&'static Server> {
 #[cfg_attr(docsrs, doc(cfg(feature = "tokio")))]
 pub async fn shared_with_options_async(opts: Options) -> Result<&'static Server> {
     let slot = slot_for(&opts);
-    let mut waited_for = None;
-    loop {
-        let mut notified = std::pin::pin!(slot.notify.notified());
-        {
-            let mut state = slot.lock();
-            match Slot::next(&mut state, waited_for, &opts) {
-                Next::Return(result) => return result,
-                Next::Wait(attempt) => waited_for = Some(attempt),
-                Next::Start => {
-                    waited_for = Some(state.attempt);
-                    let o = opts.clone();
-                    let spawned = thread::Builder::new()
-                        .name("memongo-shared".into())
-                        // The thread publishes the outcome even if this
-                        // future is dropped meanwhile.
-                        .spawn(move || slot.run_attempt(o).map(|_| ()));
-                    if let Err(e) = spawned {
-                        drop(state);
-                        slot.finish(&Err(e.into()));
-                        continue;
-                    }
-                }
+    match slot.next() {
+        Next::Return(server) => Ok(server),
+        Next::Wait(attempt) => attempt.wait_async().await,
+        Next::Start { attempt, crashed } => {
+            let running = attempt.clone();
+            // The thread publishes the outcome even if this future is
+            // dropped meanwhile.
+            let spawned = thread::Builder::new()
+                .name("memongo-shared".into())
+                .spawn(move || slot.run(&running, crashed, opts).map(|_| ()));
+            if let Err(e) = spawned {
+                slot.finish(&attempt, &Err(e.into()));
             }
-            // Register before releasing the lock so no wake-up is missed.
-            notified.as_mut().enable();
+            attempt.wait_async().await
         }
-        notified.await;
     }
 }
 
@@ -283,51 +299,125 @@ mod tests {
     use crate::LogLevel;
     use std::time::Duration;
 
-    fn no_env(_: &str) -> Option<String> {
-        None
+    fn key_with(env: &[(&str, &str)], o: &Options) -> Key {
+        let env: Vec<(String, String)> = env
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        Key::new(o, &move |name| {
+            env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+        })
+    }
+
+    #[test]
+    fn waiters_get_the_outcome_of_the_attempt_they_waited_for() {
+        let slot = Slot {
+            phase: Mutex::new(Phase::Idle),
+        };
+        let Next::Start { attempt: a, .. } = slot.next() else {
+            panic!("expected to start attempt A")
+        };
+        let Next::Wait(waited) = slot.next() else {
+            panic!("expected to wait for attempt A")
+        };
+        assert!(Arc::ptr_eq(&a, &waited));
+
+        // A fails, and a fresh caller starts B before the waiter wakes up.
+        slot.finish(&a, &Err(Error::Startup("attempt A".into())));
+        let Next::Start { attempt: b, .. } = slot.next() else {
+            panic!("expected a fresh caller to retry with attempt B")
+        };
+        slot.finish(&b, &Err(Error::Startup("attempt B".into())));
+
+        let err = waited.wait().unwrap_err();
+        assert_eq!(err.to_string(), "mongod startup failed: attempt A");
     }
 
     #[test]
     fn key_ignores_logging_and_timeouts() {
-        let a = Options::new("8.0.4").replica_set(true);
+        let a = Options::new("8.0.4").replica_set(true).mongod_bin("/m");
         let b = a
             .clone()
             .log_level(LogLevel::Silent)
             .startup_timeout(Duration::from_secs(99))
             .download_timeout(Duration::from_secs(99));
-        let key = |o: &Options| Key::new(o, no_env);
+        let key = |o: &Options| key_with(&[], o);
         assert_eq!(key(&a), key(&b));
         assert_ne!(key(&a), key(&a.clone().replica_set(false)));
-        assert_ne!(key(&a), key(&Options::new("7.0.14").replica_set(true)));
+        assert_ne!(key(&a), key(&a.clone().mongo_version("7.0.14")));
         assert_ne!(key(&a), key(&a.clone().mongod_bin("/x")));
+        assert_ne!(key(&a), key(&a.clone().port(1)));
     }
 
     #[test]
-    fn key_resolves_environment_defaults() {
-        let env = |name: &str| match name {
-            "MEMONGO_MONGOD_PORT" => Some("27017".to_string()),
-            "MEMONGO_MONGOD_BIN" => Some("/usr/bin/mongod".to_string()),
-            _ => None,
-        };
-        let key = |o: Options| Key::new(&o, env);
+    fn key_resolves_environment_variables() {
+        let env = [
+            ("MEMONGO_MONGOD_PORT", "27017"),
+            ("MEMONGO_MONGOD_BIN", "/usr/bin/mongod"),
+        ];
         assert_eq!(
-            key(Options::new("8.0.4")),
-            key(Options::new("8.0.4")
-                .port(27017)
-                .mongod_bin("/usr/bin/mongod"))
+            key_with(&env, &Options::new("8.0.4")),
+            key_with(
+                &env,
+                &Options::new("8.0.4")
+                    .port(27017)
+                    .mongod_bin("/usr/bin/mongod")
+            )
         );
         // Download settings are irrelevant once a local binary is used.
         assert_eq!(
-            key(Options::new("8.0.4")),
-            key(Options::new("8.0.4")
-                .cache_path("/c")
-                .download_url("https://x/m.tgz"))
-        );
-        assert_ne!(
-            key(Options::new("8.0.4")),
-            key(Options::new("8.0.4").port(1))
+            key_with(&env, &Options::new("8.0.4")),
+            key_with(
+                &env,
+                &Options::new("8.0.4")
+                    .cache_path("/c")
+                    .download_url("https://x/m.tgz")
+            )
         );
         // Without the env var, port 0 stays "any free port".
-        assert_eq!(Key::new(&Options::new("8.0.4"), no_env).port, 0);
+        assert_eq!(
+            key_with(&[], &Options::new("8.0.4").mongod_bin("/m")).port,
+            0
+        );
+
+        let url = [("MEMONGO_DOWNLOAD_URL", "https://x/m.tgz")];
+        assert_eq!(
+            key_with(&url, &Options::new("8.0.4").cache_path("/c")),
+            key_with(
+                &url,
+                &Options::new("8.0.4")
+                    .cache_path("/c")
+                    .download_url("https://x/m.tgz")
+            )
+        );
+    }
+
+    #[test]
+    fn key_resolves_default_cache_and_download_url() {
+        let env = [("XDG_CACHE_HOME", "/cache")];
+        let o = Options::new("8.0.4").download_url("https://x/m.tgz");
+        assert_eq!(
+            key_with(&env, &o),
+            key_with(&env, &o.clone().cache_path("/cache/memongo"))
+        );
+        let home = [("HOME", "/home/u")];
+        let default_cache = if std::env::consts::OS == "macos" {
+            "/home/u/Library/Caches/memongo"
+        } else {
+            "/home/u/.cache/memongo"
+        };
+        assert_eq!(
+            key_with(&home, &o),
+            key_with(&home, &o.clone().cache_path(default_cache))
+        );
+
+        // The URL derived from the version, where this system is supported.
+        if let Ok(spec) = crate::mongobin::make_download_spec("8.0.4") {
+            let o = Options::new("8.0.4").cache_path("/c");
+            assert_eq!(
+                key_with(&[], &o),
+                key_with(&[], &o.clone().download_url(spec.download_url()))
+            );
+        }
     }
 }

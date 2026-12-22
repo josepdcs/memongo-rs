@@ -59,10 +59,14 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
     /// A copy of this error, to report one failure to several callers.
-    /// `std::io::Error` is not `Clone`, so I/O errors keep their kind and
-    /// message but lose their source.
+    /// `std::io::Error` is not `Clone`: OS errors are rebuilt from their
+    /// errno, so `raw_os_error()` is preserved; other I/O errors keep their
+    /// kind and message but lose their source.
     pub(crate) fn duplicate(&self) -> Error {
-        let io = |e: &std::io::Error| std::io::Error::new(e.kind(), e.to_string());
+        let io = |e: &std::io::Error| match e.raw_os_error() {
+            Some(code) => std::io::Error::from_raw_os_error(code),
+            None => std::io::Error::new(e.kind(), e.to_string()),
+        };
         match self {
             Error::UnsupportedSystem(m) => Error::UnsupportedSystem(m.clone()),
             Error::UnsupportedMongoVersion { version, msg } => Error::UnsupportedMongoVersion {
@@ -105,5 +109,12 @@ mod tests {
             unreachable!()
         };
         assert_eq!(d.kind(), std::io::ErrorKind::NotFound);
+
+        let os = Error::Io(std::io::Error::from_raw_os_error(2));
+        let Error::Io(d) = os.duplicate() else {
+            unreachable!()
+        };
+        assert_eq!(d.raw_os_error(), Some(2));
+        assert_eq!(os.to_string(), Error::Io(d).to_string());
     }
 }

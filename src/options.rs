@@ -203,13 +203,33 @@ impl Options {
     /// Resolves environment variables and defaults. Returns whether the port
     /// was picked automatically (and may therefore be retried on collision).
     pub(crate) fn fill_defaults(&mut self) -> Result<bool> {
+        self.resolve(&env)?;
+        let auto_port = self.port == 0;
+        if auto_port {
+            self.port = get_free_port().map_err(Error::FreePort)?;
+        }
+
+        if self.startup_timeout.is_zero() {
+            self.startup_timeout = DEFAULT_STARTUP_TIMEOUT;
+        }
+        if self.download_timeout.is_zero() {
+            self.download_timeout = mongobin::DEFAULT_DOWNLOAD_TIMEOUT;
+        }
+        Ok(auto_port)
+    }
+
+    /// Resolves where mongod comes from (binary, download URL and cache, from
+    /// the options, the environment or the defaults) and the port from
+    /// `MEMONGO_MONGOD_PORT`. Port 0 stays 0 ("any free port"). `env` looks up
+    /// environment variables; it is a parameter so that tests can fake it.
+    pub(crate) fn resolve(&mut self, env: &dyn Fn(&str) -> Option<String>) -> Result<()> {
         if self.mongod_bin.is_none() {
             self.mongod_bin = env("MEMONGO_MONGOD_BIN").map(PathBuf::from);
         }
         if self.mongod_bin.is_none() {
             // No local binary: we need a cache path and a download URL.
             if self.cache_path.is_none() {
-                self.cache_path = Some(default_cache_path());
+                self.cache_path = Some(default_cache_path(env));
             }
 
             self.download_url = match self.download_url.take().filter(|u| !u.is_empty()) {
@@ -229,18 +249,7 @@ impl Options {
                 .parse()
                 .map_err(|e: std::num::ParseIntError| Error::InvalidPortEnv(e.to_string()))?;
         }
-        let auto_port = self.port == 0;
-        if auto_port {
-            self.port = get_free_port().map_err(Error::FreePort)?;
-        }
-
-        if self.startup_timeout.is_zero() {
-            self.startup_timeout = DEFAULT_STARTUP_TIMEOUT;
-        }
-        if self.download_timeout.is_zero() {
-            self.download_timeout = mongobin::DEFAULT_DOWNLOAD_TIMEOUT;
-        }
-        Ok(auto_port)
+        Ok(())
     }
 
     pub(crate) fn get_logger(&self) -> Logger {
@@ -262,14 +271,14 @@ impl Options {
     }
 }
 
-fn default_cache_path() -> PathBuf {
+fn default_cache_path(env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
     if let Some(p) = env("MEMONGO_CACHE_PATH") {
         return p.into();
     }
     if let Some(x) = env("XDG_CACHE_HOME") {
         return PathBuf::from(x).join("memongo");
     }
-    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    let home = PathBuf::from(env("HOME").unwrap_or_default());
     if std::env::consts::OS == "macos" {
         home.join("Library").join("Caches").join("memongo")
     } else {

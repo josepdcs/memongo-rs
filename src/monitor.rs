@@ -1,56 +1,53 @@
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 
 use crate::error::{Error, Result};
 
-/// Waits for the parent (`$1`) to exit, kills mongod (`$2`), waits briefly
-/// for it to go away and removes the remaining arguments (data directory,
-/// keyfile). Paths are passed as arguments, never interpolated.
+/// Waits for EOF on stdin, kills mongod (`$1`), waits briefly for it to go
+/// away and removes the remaining arguments (data directory, keyfile).
+/// Paths are passed as arguments, never interpolated.
 const MONITOR_SCRIPT: &str = r#"
-while kill -0 "$1" 2>/dev/null; do sleep 1; done
-kill -9 "$2" 2>/dev/null
+cat >/dev/null
+kill -9 "$1" 2>/dev/null
 i=0
-while kill -0 "$2" 2>/dev/null && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
-shift 2
+while kill -0 "$1" 2>/dev/null && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+shift
 [ "$#" -gt 0 ] && rm -rf -- "$@"
 "#;
 
-/// Runs a subprocess that, when `parent` exits, kills `child` and removes
-/// `cleanup` paths. This prevents orphaned mongod processes and leftover data
-/// directories if the host process dies, and cleans up servers that are never
-/// dropped (see [`crate::shared`]).
-pub fn run_monitor(parent: u32, child: u32, cleanup: &[&Path]) -> Result<Child> {
-    Command::new("/bin/sh")
+/// Runs a subprocess that kills `child` and removes `cleanup` paths once the
+/// returned pipe is closed. Only this process holds the pipe's write end
+/// (it is close-on-exec), and the OS closes it when this process exits, even
+/// if it is killed or never reaped by its parent. This prevents orphaned
+/// mongod processes and leftover data directories, and cleans up servers
+/// that are never dropped (see [`crate::shared`]).
+///
+/// Dropping the pipe triggers the cleanup, so kill the watcher first when
+/// cleaning up normally.
+pub fn run_monitor(child: u32, cleanup: &[&Path]) -> Result<(Child, ChildStdin)> {
+    let mut watcher = Command::new("/bin/sh")
         .arg("-c")
         .arg(MONITOR_SCRIPT)
         .arg("memongo-watcher")
-        .arg(parent.to_string())
         .arg(child.to_string())
         .args(cleanup)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         // Own process group: a Ctrl-C or a test runner timeout that signals
         // the test process group must not kill the watcher before cleanup.
         .process_group(0)
         .spawn()
-        .map_err(|e| Error::Startup(format!("error starting watcher process: {e}")))
+        .map_err(|e| Error::Startup(format!("error starting watcher process: {e}")))?;
+    let pipe = watcher.stdin.take().expect("piped");
+    Ok((watcher, pipe))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
-
-    fn alive(pid: u32) -> bool {
-        Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stderr(Stdio::null())
-            .status()
-            .unwrap()
-            .success()
-    }
 
     fn wait_until(mut cond: impl FnMut() -> bool) -> bool {
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -64,7 +61,7 @@ mod tests {
     }
 
     #[test]
-    fn kills_child_and_removes_paths_when_parent_exits() {
+    fn kills_child_and_removes_paths_when_the_pipe_closes() {
         let dir = tempfile::tempdir().unwrap();
         // Paths with spaces and quotes must be passed through verbatim.
         let data = dir.path().join("data dir 'x'");
@@ -75,17 +72,29 @@ mod tests {
         let untouched = dir.path().join("untouched");
         std::fs::write(&untouched, "u").unwrap();
 
-        let mut parent = Command::new("sleep").arg("30").spawn().unwrap();
         let mut child = Command::new("sleep").arg("30").spawn().unwrap();
-        let mut watcher = run_monitor(parent.id(), child.id(), &[&data, &keyfile]).unwrap();
+        let (mut watcher, pipe) = run_monitor(child.id(), &[&data, &keyfile]).unwrap();
 
-        parent.kill().unwrap();
-        parent.wait().unwrap();
+        // What happens when this process exits.
+        drop(pipe);
         // Reap `child` once killed so `kill -0` stops seeing a zombie.
         assert!(wait_until(|| child.try_wait().unwrap().is_some()));
         assert!(wait_until(|| watcher.try_wait().unwrap().is_some()));
         assert!(!data.exists() && !keyfile.exists());
         assert!(untouched.exists());
+    }
+
+    #[test]
+    fn does_nothing_while_the_pipe_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let (mut watcher, _pipe) = run_monitor(child.id(), &[dir.path()]).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(child.try_wait().unwrap().is_none() && dir.path().exists());
+        let _ = watcher.kill();
+        let _ = watcher.wait();
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]
@@ -98,22 +107,9 @@ mod tests {
             String::from_utf8(out.stdout).unwrap().trim().to_string()
         };
         let mut child = Command::new("sleep").arg("30").spawn().unwrap();
-        let mut watcher = run_monitor(std::process::id(), child.id(), &[]).unwrap();
+        let (mut watcher, _pipe) = run_monitor(child.id(), &[]).unwrap();
         assert_eq!(pgid(watcher.id()), watcher.id().to_string());
         assert_ne!(pgid(watcher.id()), pgid(std::process::id()));
-        let _ = watcher.kill();
-        let _ = watcher.wait();
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-
-    #[test]
-    fn does_nothing_while_parent_is_alive() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
-        let mut watcher = run_monitor(std::process::id(), child.id(), &[dir.path()]).unwrap();
-        std::thread::sleep(Duration::from_millis(1500));
-        assert!(alive(child.id()) && dir.path().exists());
         let _ = watcher.kill();
         let _ = watcher.wait();
         let _ = child.kill();

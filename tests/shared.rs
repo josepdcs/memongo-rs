@@ -176,6 +176,13 @@ fn a_crashed_server_is_replaced() {
     assert!(second.is_running());
     assert!(std::ptr::eq(second, opts(bin).start_shared().unwrap()));
     assert_eq!(launches(dir.path()).len(), 2);
+
+    // The crashed instance was reaped and its files removed right away,
+    // not at process exit.
+    let (old_pid, old_db) = launches(dir.path())[0].clone();
+    assert!(!alive(old_pid), "crashed mongod {old_pid} was not reaped");
+    assert!(!old_db.exists(), "{} was left behind", old_db.display());
+    assert_eq!(first.pid(), None);
 }
 
 const CHILD_ENV: &str = "MEMONGO_SHARED_TEST_BIN";
@@ -225,11 +232,15 @@ async fn shared_async_returns_the_same_server() {
     assert_eq!(launches(dir.path()).len(), 1);
 }
 
+#[cfg(all(feature = "tokio", target_os = "linux"))]
+const THREADS_CHILD_ENV: &str = "MEMONGO_SHARED_THREADS_TEST_BIN";
+
 /// Async callers waiting for a cold start must not each get an OS thread:
-/// only one thread starts mongod.
+/// only one thread starts mongod. Runs in its own process (see
+/// `async_waiters_do_not_spawn_threads`) so no other test's threads count.
 #[cfg(all(feature = "tokio", target_os = "linux"))]
 #[tokio::test(flavor = "current_thread")]
-async fn async_waiters_do_not_spawn_threads() {
+async fn child_process_counts_startup_threads() {
     fn startup_threads() -> usize {
         std::fs::read_dir("/proc/self/task")
             .unwrap()
@@ -238,28 +249,69 @@ async fn async_waiters_do_not_spawn_threads() {
             .count()
     }
 
-    let dir = tempfile::tempdir().unwrap();
-    let bin = fake_mongod(dir.path(), &format!("sleep 1; {}", ready_on(5108)));
+    let Some(bin) = std::env::var_os(THREADS_CHILD_ENV) else {
+        return;
+    };
+    let bin = PathBuf::from(bin);
+    let gate = bin.parent().unwrap().join("gate");
+
     let mut waiters = tokio::task::JoinSet::new();
     for _ in 0..50 {
         waiters.spawn(opts(bin.clone()).start_shared_async());
     }
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // mongod cannot become ready before the gate opens, so the startup
+    // thread is still running when it is counted.
+    // Let the tasks run (this runtime has a single thread) until mongod
+    // has been launched.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while launches(bin.parent().unwrap()).is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(launches(bin.parent().unwrap()).len(), 1);
     assert_eq!(startup_threads(), 1);
+    std::fs::write(&gate, "").unwrap();
 
     let servers: Vec<_> = waiters.join_all().await;
-    let first = servers[0].as_ref().unwrap();
+    let first = *servers[0].as_ref().unwrap();
     assert!(
         servers
             .iter()
-            .all(|s| std::ptr::eq(*s.as_ref().unwrap(), *first))
+            .all(|s| std::ptr::eq(*s.as_ref().unwrap(), first))
     );
-    assert_eq!(launches(dir.path()).len(), 1);
+    assert_eq!(launches(bin.parent().unwrap()).len(), 1);
 
     // A cached server is returned without spawning anything.
-    wait_until(|| startup_threads() == 0);
+    assert!(wait_until(|| startup_threads() == 0));
     for _ in 0..50 {
         opts(bin.clone()).start_shared_async().await.unwrap();
     }
     assert_eq!(startup_threads(), 0);
+}
+
+#[cfg(all(feature = "tokio", target_os = "linux"))]
+#[test]
+fn async_waiters_do_not_spawn_threads() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = fake_mongod(
+        dir.path(),
+        &format!(
+            "while [ ! -e \"$DIR/gate\" ]; do sleep 0.05; done\n{}",
+            ready_on(5108)
+        ),
+    );
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "child_process_counts_startup_threads",
+            "--nocapture",
+        ])
+        .env(THREADS_CHILD_ENV, &bin)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

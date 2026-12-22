@@ -2,10 +2,9 @@ use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, LazyLock};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -28,15 +27,24 @@ const STARTUP_OUTPUT_LINES: usize = 20;
 #[derive(Debug)]
 #[must_use = "the server is stopped as soon as the `Server` is dropped"]
 pub struct Server {
-    child: Option<Child>,
-    watcher: Option<Child>,
-    db_dir: Option<PathBuf>,
-    keyfile: Option<PathBuf>,
+    /// Behind a mutex so that a shared `&'static Server` can check and
+    /// release its processes and files without being dropped.
+    procs: Mutex<Processes>,
     logger: Logger,
     port: u16,
     replica_set: Option<String>,
-    /// Set when mongod closes its stdout, i.e. when it exits.
-    exited: Arc<AtomicBool>,
+}
+
+/// What [`Server::shutdown`] has to stop or remove.
+#[derive(Debug, Default)]
+struct Processes {
+    child: Option<Child>,
+    watcher: Option<Child>,
+    /// The watcher cleans up when this pipe is closed, i.e. when this
+    /// process exits; see [`monitor::run_monitor`].
+    watcher_pipe: Option<ChildStdin>,
+    db_dir: Option<PathBuf>,
+    keyfile: Option<PathBuf>,
 }
 
 /// Runs a MongoDB server of the given version (e.g. `"8.0.4"`) with default
@@ -309,36 +317,36 @@ fn launch(opts: &Options, bin_path: &Path, deadline: Instant, logger: &Logger) -
 
     // From here on, dropping `server` stops mongod and removes its files.
     let mut server = Server {
-        child: None,
-        watcher: None,
-        db_dir: Some(db_dir),
-        keyfile,
+        procs: Mutex::new(Processes {
+            db_dir: Some(db_dir),
+            keyfile,
+            ..Default::default()
+        }),
         logger: logger.clone(),
         port: opts.port,
         replica_set: None,
-        exited: Arc::default(),
     };
-    let child = server.child.insert(
+    let procs = server
+        .procs
+        .get_mut()
+        .unwrap_or_else(PoisonError::into_inner);
+    let child = procs.child.insert(
         child.map_err(|e| Error::Startup(format!("error running {}: {e}", bin_path.display())))?,
     );
 
     let (tx, rx) = mpsc::channel();
-    spawn_stdout_handler(
-        child.stdout.take().expect("piped"),
-        logger.clone(),
-        tx,
-        server.exited.clone(),
-    );
+    spawn_stdout_handler(child.stdout.take().expect("piped"), logger.clone(), tx);
     spawn_stderr_handler(child.stderr.take().expect("piped"), logger.clone());
 
     logger.debug("Started mongod; starting watcher");
 
     // The watcher kills mongod and removes its files if this process dies, so
     // it isn't reparented under init and no data is left behind.
-    let mut cleanup: Vec<&Path> = server.db_dir.iter().map(PathBuf::as_path).collect();
-    cleanup.extend(server.keyfile.as_deref());
-    let watcher = monitor::run_monitor(std::process::id(), child.id(), &cleanup)?;
-    server.watcher = Some(watcher);
+    let mut cleanup: Vec<&Path> = procs.db_dir.iter().map(PathBuf::as_path).collect();
+    cleanup.extend(procs.keyfile.as_deref());
+    let (watcher, pipe) = monitor::run_monitor(child.id(), &cleanup)?;
+    procs.watcher = Some(watcher);
+    procs.watcher_pipe = Some(pipe);
 
     logger.debug("Started watcher; waiting for mongod to report port number");
     let startup = Instant::now();
@@ -493,23 +501,45 @@ impl Server {
     /// Whether mongod is still running: `false` once [`stop`](Self::stop)
     /// was called or if mongod exited on its own (e.g. it crashed).
     pub fn is_running(&self) -> bool {
-        self.child.is_some() && !self.exited.load(Ordering::SeqCst)
+        // `try_wait` also reaps mongod if it has exited.
+        self.procs()
+            .child
+            .as_mut()
+            .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
     }
 
     /// The OS process id of `mongod`, or `None` once stopped.
     pub fn pid(&self) -> Option<u32> {
-        self.child.as_ref().map(Child::id)
+        self.procs().child.as_ref().map(Child::id)
     }
 
     /// Kills the mongo server and removes its data. Safe to call repeatedly.
     pub fn stop(&mut self) {
-        if let Some(pid) = self.pid() {
-            self.logger.debug(format!("Stopping mongod (pid {pid})"));
+        self.shutdown();
+    }
+
+    fn procs(&self) -> MutexGuard<'_, Processes> {
+        self.procs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// [`stop`](Self::stop) through a shared reference, for shared servers
+    /// that are never dropped.
+    pub(crate) fn shutdown(&self) {
+        // Take everything, then release the lock before running the logger
+        // (user code) and blocking on the processes.
+        let Processes {
+            child,
+            watcher,
+            watcher_pipe,
+            db_dir,
+            keyfile,
+        } = std::mem::take(&mut *self.procs());
+        if let Some(c) = &child {
+            self.logger
+                .debug(format!("Stopping mongod (pid {})", c.id()));
         }
-        for (name, proc) in [
-            ("mongod", self.child.take()),
-            ("watcher", self.watcher.take()),
-        ] {
+        // Stop the watcher before closing its pipe, which would trigger it.
+        for (name, proc) in [("mongod", child), ("watcher", watcher)] {
             if let Some(mut p) = proc {
                 if let Err(e) = p.kill() {
                     self.logger
@@ -519,13 +549,14 @@ impl Server {
                 let _ = p.wait();
             }
         }
-        if let Some(dir) = self.db_dir.take()
+        drop(watcher_pipe);
+        if let Some(dir) = db_dir
             && let Err(e) = fs::remove_dir_all(dir)
         {
             self.logger
                 .warn(format!("error removing data directory: {e}"));
         }
-        if let Some(k) = self.keyfile.take() {
+        if let Some(k) = keyfile {
             let _ = fs::remove_file(k);
         }
     }
@@ -533,7 +564,7 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.stop();
+        self.shutdown();
     }
 }
 
@@ -597,13 +628,7 @@ impl StartupPatterns {
 /// Relays mongod's stdout to the logger and reports exactly one startup
 /// message (port or failure) on `tx`. Failures include mongod's last output
 /// lines to ease diagnosis.
-/// Also sets `exited` once stdout is closed, which happens when mongod exits.
-fn spawn_stdout_handler(
-    stdout: impl Read + Send + 'static,
-    log: Logger,
-    tx: Sender<Startup>,
-    exited: Arc<AtomicBool>,
-) {
+fn spawn_stdout_handler(stdout: impl Read + Send + 'static, log: Logger, tx: Sender<Startup>) {
     spawn_named("memongo-stdout", move || {
         let patterns = StartupPatterns::new();
         let mut recent = VecDeque::with_capacity(STARTUP_OUTPUT_LINES);
@@ -612,17 +637,10 @@ fn spawn_stdout_handler(
             let lines: Vec<&str> = recent.iter().map(String::as_str).collect();
             Startup::Failed(format!("{msg}; last mongod output:\n{}", lines.join("\n")))
         };
-        for line in BufReader::new(stdout).lines() {
-            let line = match line {
-                Ok(l) => l,
-                Err(e) => {
-                    log.warn(format!("reading mongod stdout failed: {e}"));
-                    break;
-                }
-            };
+        let read = for_each_line(stdout, |line| {
             log.debug(format!("[Mongod stdout] {line}"));
             if sent {
-                continue;
+                return;
             }
             if recent.len() == STARTUP_OUTPUT_LINES {
                 recent.pop_front();
@@ -639,8 +657,10 @@ fn spawn_stdout_handler(
                 sent = true;
                 recent.clear();
             }
+        });
+        if let Err(e) = read {
+            log.warn(format!("reading mongod stdout failed: {e}"));
         }
-        exited.store(true, Ordering::SeqCst);
         if !sent {
             let _ = tx.send(with_output(
                 "mongod exited before startup completed".into(),
@@ -652,16 +672,28 @@ fn spawn_stdout_handler(
 
 fn spawn_stderr_handler(stderr: impl Read + Send + 'static, log: Logger) {
     spawn_named("memongo-stderr", move || {
-        for line in BufReader::new(stderr).lines() {
-            match line {
-                Ok(l) => log.debug(format!("[Mongod stderr] {l}")),
-                Err(e) => {
-                    log.warn(format!("reading mongod stderr failed: {e}"));
-                    break;
-                }
-            }
+        let read = for_each_line(stderr, |l| log.debug(format!("[Mongod stderr] {l}")));
+        if let Err(e) = read {
+            log.warn(format!("reading mongod stderr failed: {e}"));
         }
     });
+}
+
+/// Calls `f` with every line of `r` until EOF. Invalid UTF-8 is replaced
+/// rather than ending the stream, so mongod's output keeps being relayed.
+fn for_each_line(r: impl Read, mut f: impl FnMut(String)) -> std::io::Result<()> {
+    let mut r = BufReader::new(r);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        if r.read_until(b'\n', &mut buf)? == 0 {
+            return Ok(());
+        }
+        while matches!(buf.last(), Some(b'\n' | b'\r')) {
+            buf.pop();
+        }
+        f(String::from_utf8_lossy(&buf).into_owned());
+    }
 }
 
 #[cfg(test)]
@@ -760,7 +792,7 @@ mod tests {
                 s.uri_with_random_db()
                     .starts_with("mongodb://localhost:4242/")
             );
-            let dir = s.db_dir.clone().unwrap();
+            let dir = s.procs().db_dir.clone().unwrap();
             assert!(dir.exists());
             s.stop();
             assert!(!dir.exists());
