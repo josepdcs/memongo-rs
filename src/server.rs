@@ -103,16 +103,38 @@ pub async fn start_with_options_async(opts: Options) -> Result<Server> {
         .name("memongo-start".into())
         .spawn(move || {
             let result = catch_unwind(AssertUnwindSafe(|| start_blocking(opts)));
-            // If the receiver is gone, the returned Server is dropped here,
-            // which stops mongod and removes its data.
-            let _ = tx.send(result);
+            // If the receiver is gone, stop the server right here: we are
+            // already off the async runtime.
+            if let Err(mut undelivered) = tx.send(Delivery(Some(result))) {
+                drop(undelivered.0.take());
+            }
         })?;
-    match rx.await {
-        Ok(Ok(result)) => result,
-        Ok(Err(panic)) => resume_unwind(panic),
-        Err(_) => Err(Error::Startup(
+    match rx.await.map(|mut d| d.0.take()) {
+        Ok(Some(Ok(result))) => result,
+        Ok(Some(Err(panic))) => resume_unwind(panic),
+        Ok(None) | Err(_) => Err(Error::Startup(
             "the memongo startup thread ended without a result".into(),
         )),
+    }
+}
+
+/// The startup result sent to an async caller. If the caller's future is
+/// cancelled after the result was sent but before it was received, the
+/// receiver drops it on the async runtime's thread: stop the server on a
+/// separate thread then, since [`Server::stop`] blocks.
+#[cfg(feature = "tokio")]
+struct Delivery(Option<thread::Result<Result<Server>>>);
+
+#[cfg(feature = "tokio")]
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        if let Some(Ok(Ok(server))) = self.0.take() {
+            // If spawning fails, the closure, and with it the server, is
+            // dropped right here instead.
+            let _ = thread::Builder::new()
+                .name("memongo-cleanup".into())
+                .spawn(move || drop(server));
+        }
     }
 }
 
@@ -448,6 +470,9 @@ impl Server {
 
     /// Kills the mongo server and removes its data. Safe to call repeatedly.
     pub fn stop(&mut self) {
+        if let Some(pid) = self.pid() {
+            self.logger.debug(format!("Stopping mongod (pid {pid})"));
+        }
         for (name, proc) in [
             ("mongod", self.child.take()),
             ("watcher", self.watcher.take()),

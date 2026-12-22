@@ -169,6 +169,57 @@ mod with_fake_mongod {
             assert!(matches!(err, Error::MissingVersion), "{err}");
         }
 
+        // The startup thread has already sent the Server, but the caller's
+        // future is dropped before receiving it: the Server must be stopped
+        // off the caller's thread, since stopping blocks.
+        #[test]
+        fn cancelled_after_send_stops_off_thread() {
+            use std::future::{Future, poll_fn};
+            use std::task::Poll;
+
+            let dir = tempfile::tempdir().unwrap();
+            let pid_file = dir.path().join("pid");
+            let (_d, bin) = fake_mongod(&format!(
+                "echo $$ > {}; echo 'waiting for connections on port 4747'; exec sleep 30",
+                pid_file.display()
+            ));
+            let stop_threads = Arc::new(Mutex::new(Vec::<String>::new()));
+            let sink = stop_threads.clone();
+            let mut o = opts(bin);
+            o.logger = Some(Logger::with_sink(LogLevel::Debug, move |l| {
+                if l.contains("Stopping mongod") {
+                    let name = std::thread::current().name().unwrap_or("?").to_string();
+                    sink.lock().unwrap().push(name);
+                }
+            }));
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let mut fut = std::pin::pin!(o.start_async());
+                // Poll once to launch the startup thread, then stop polling.
+                poll_fn(|cx| {
+                    assert!(fut.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                // Let startup finish and send the Server without receiving it.
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while !pid_file.exists() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                std::thread::sleep(Duration::from_millis(500));
+                // `fut` is dropped at the end of this block.
+            });
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while stop_threads.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(*stop_threads.lock().unwrap(), ["memongo-cleanup"]);
+        }
+
         #[tokio::test(flavor = "current_thread")]
         async fn dropped_start_future_still_cleans_up() {
             let dir = tempfile::tempdir().unwrap();
