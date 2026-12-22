@@ -109,6 +109,96 @@ mod with_fake_mongod {
             .startup_timeout(Duration::from_secs(3))
     }
 
+    #[cfg(feature = "tokio")]
+    mod with_tokio_feature {
+        use super::*;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        // mongod becomes ready after 1 s; meanwhile a ticker task must keep
+        // running on the same runtime, proving start_async does not block it.
+        async fn start_does_not_block_runtime() {
+            let (_d, bin) =
+                fake_mongod("sleep 1; echo 'waiting for connections on port 4545'; exec sleep 30");
+            let ticks = Arc::new(AtomicU32::new(0));
+            let t = ticks.clone();
+            let ticker = tokio::spawn(async move {
+                loop {
+                    t.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            });
+            let server = opts(bin).start_async().await.unwrap();
+            ticker.abort();
+            assert_eq!(server.port(), 4545);
+            assert!(
+                ticks.load(Ordering::SeqCst) >= 5,
+                "runtime was blocked: {} ticks",
+                ticks.load(Ordering::SeqCst)
+            );
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn start_async_on_current_thread_runtime() {
+            start_does_not_block_runtime().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+        async fn start_async_on_multi_thread_runtime() {
+            start_does_not_block_runtime().await;
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn start_async_reports_errors() {
+            let (_d, bin) = fake_mongod("echo 'addr already in use'; exec sleep 30");
+            let err = memongo::start_with_options_async(opts(bin))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::Startup(_)), "{err}");
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn start_async_without_any_source_fails() {
+            if std::env::var_os("MEMONGO_MONGOD_BIN").is_some()
+                || std::env::var_os("MEMONGO_DOWNLOAD_URL").is_some()
+            {
+                return;
+            }
+            let err = Options::default().start_async().await.unwrap_err();
+            assert!(matches!(err, Error::MissingVersion), "{err}");
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn dropped_start_future_still_cleans_up() {
+            let dir = tempfile::tempdir().unwrap();
+            let pid_file = dir.path().join("pid");
+            let (_d, bin) = fake_mongod(&format!(
+                "echo $$ > {}; sleep 1; echo 'waiting for connections on port 4646'; exec sleep 30",
+                pid_file.display()
+            ));
+            let fut = opts(bin).start_async();
+            // Cancel the start while mongod is still starting up.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(300), fut)
+                    .await
+                    .is_err()
+            );
+            let pid = std::fs::read_to_string(&pid_file).unwrap();
+            let alive = || {
+                std::process::Command::new("kill")
+                    .args(["-0", pid.trim()])
+                    .status()
+                    .unwrap()
+                    .success()
+            };
+            // Startup finishes in the background, then the Server is dropped.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while alive() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert!(!alive(), "mongod {} still running", pid.trim());
+        }
+    }
+
     #[test]
     fn server_exposes_port_and_uris() {
         let (_d, bin) = fake_mongod("echo 'waiting for connections on port 4343'; exec sleep 30");

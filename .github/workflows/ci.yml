@@ -25,7 +25,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets
-      - run: cargo doc --no-deps
+      - run: cargo clippy --all-targets --all-features
+      - run: cargo doc --no-deps --all-features
         env:
           RUSTDOCFLAGS: -D warnings
 
@@ -37,6 +38,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.94.1
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --all-targets
+      - run: cargo check --all-targets --all-features
 
   test:
     name: Tests (${{ matrix.os }})
@@ -53,6 +55,8 @@ jobs:
       - run: cargo test --lib
       - run: cargo test --test public_api
       - run: cargo test --doc
+      - name: Tests with the tokio feature
+        run: cargo test --all-features
 
   examples:
     name: Examples, real mongod (${{ matrix.os }})
@@ -78,6 +82,8 @@ jobs:
         run: find "$MEMONGO_CACHE_PATH" -type f -name mongod | grep .
       - name: Run options example (replica set)
         run: cargo run --example options
+      - name: Run async example (tokio feature)
+        run: cargo run --example async --features tokio
 
   package:
     name: Package
