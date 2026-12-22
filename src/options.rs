@@ -99,6 +99,21 @@ impl Options {
         crate::start_with_options(self)
     }
 
+    /// Async version of [`Options::start`]. Same as
+    /// [`start_with_options_async`](crate::start_with_options_async).
+    ///
+    /// ```no_run
+    /// # async fn f() -> memongo::Result<()> {
+    /// let server = memongo::Options::new("8.0.4").replica_set(true).start_async().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[cfg(feature = "tokio")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "tokio")))]
+    pub async fn start_async(self) -> Result<crate::Server> {
+        crate::start_with_options_async(self).await
+    }
+
     /// Sets [`mongo_version`](Self::mongo_version).
     pub fn mongo_version(mut self, version: impl Into<String>) -> Self {
         self.mongo_version = version.into();

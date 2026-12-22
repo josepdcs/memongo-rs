@@ -21,8 +21,27 @@
 //! binaries, cache location, logging, ...) and the environment variables
 //! that override them.
 //!
+//! # Async
+//!
+//! The API is synchronous, and safe to call from async tests. Enable the
+//! `tokio` feature for awaitable versions that do not block the runtime:
+// The async items only exist with the `tokio` feature: link to them only then.
+#![cfg_attr(
+    feature = "tokio",
+    doc = "[`start_async`], [`start_with_options_async`] and [`Options::start_async`]."
+)]
+#![cfg_attr(
+    not(feature = "tokio"),
+    doc = "`start_async`, `start_with_options_async` and `Options::start_async`."
+)]
+//!
+//! ```toml
+//! memongo = { version = "0.2", features = ["tokio"] }
+//! ```
+//!
 //! Only Linux and macOS are supported.
 #![warn(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod error;
 mod logger;
@@ -37,3 +56,5 @@ pub use logger::{LogLevel, Logger};
 pub use options::Options;
 pub use random::{DB_NAME_CHARS, DB_NAME_LEN, random_database};
 pub use server::{Server, start, start_with_options};
+#[cfg(feature = "tokio")]
+pub use server::{start_async, start_with_options_async};

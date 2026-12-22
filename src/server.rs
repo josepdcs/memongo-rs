@@ -44,6 +44,20 @@ pub fn start(version: &str) -> Result<Server> {
     Options::new(version).start()
 }
 
+/// Async version of [`start`]: awaits instead of blocking the calling thread.
+///
+/// ```no_run
+/// # async fn f() -> memongo::Result<()> {
+/// let server = memongo::start_async("8.0.4").await?;
+/// # Ok(())
+/// # }
+/// ```
+#[cfg(feature = "tokio")]
+#[cfg_attr(docsrs, doc(cfg(feature = "tokio")))]
+pub async fn start_async(version: &str) -> Result<Server> {
+    Options::new(version).start_async().await
+}
+
 // ephemeralForTest was removed in MongoDB 7.0.
 fn wiredtiger_only(version: &str) -> bool {
     version
@@ -57,13 +71,70 @@ fn wiredtiger_only(version: &str) -> bool {
 ///
 /// This call blocks while downloading and starting mongod. It may be called
 /// from inside an async runtime (e.g. a `#[tokio::test]`): the blocking work
-/// runs on a dedicated thread.
+/// runs on a dedicated thread. With the `tokio` feature,
+#[cfg_attr(feature = "tokio", doc = "[`start_with_options_async`]")]
+#[cfg_attr(not(feature = "tokio"), doc = "`start_with_options_async`")]
+/// avoids blocking the caller altogether.
 pub fn start_with_options(opts: Options) -> Result<Server> {
     // The download and the replica set setup use blocking clients that would
     // panic if run on a thread driving an async runtime.
     match thread::spawn(move || start_blocking(opts)).join() {
         Ok(r) => r,
         Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+/// Async version of [`start_with_options`].
+///
+/// Downloading and starting mongod run on a dedicated thread while the
+/// returned future awaits the result, so the async runtime keeps making
+/// progress. It works on any runtime flavor (and does not need a tokio
+/// runtime at all).
+///
+/// If the future is dropped before completing, startup still finishes in the
+/// background and the server is then stopped and cleaned up.
+#[cfg(feature = "tokio")]
+#[cfg_attr(docsrs, doc(cfg(feature = "tokio")))]
+pub async fn start_with_options_async(opts: Options) -> Result<Server> {
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    thread::Builder::new()
+        .name("memongo-start".into())
+        .spawn(move || {
+            let result = catch_unwind(AssertUnwindSafe(|| start_blocking(opts)));
+            // If the receiver is gone, stop the server right here: we are
+            // already off the async runtime.
+            if let Err(mut undelivered) = tx.send(Delivery(Some(result))) {
+                drop(undelivered.0.take());
+            }
+        })?;
+    match rx.await.map(|mut d| d.0.take()) {
+        Ok(Some(Ok(result))) => result,
+        Ok(Some(Err(panic))) => resume_unwind(panic),
+        Ok(None) | Err(_) => Err(Error::Startup(
+            "the memongo startup thread ended without a result".into(),
+        )),
+    }
+}
+
+/// The startup result sent to an async caller. If the caller's future is
+/// cancelled after the result was sent but before it was received, the
+/// receiver drops it on the async runtime's thread: stop the server on a
+/// separate thread then, since [`Server::stop`] blocks.
+#[cfg(feature = "tokio")]
+struct Delivery(Option<thread::Result<Result<Server>>>);
+
+#[cfg(feature = "tokio")]
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        if let Some(Ok(Ok(server))) = self.0.take() {
+            // If spawning fails, the closure, and with it the server, is
+            // dropped right here instead.
+            let _ = thread::Builder::new()
+                .name("memongo-cleanup".into())
+                .spawn(move || drop(server));
+        }
     }
 }
 
@@ -399,6 +470,9 @@ impl Server {
 
     /// Kills the mongo server and removes its data. Safe to call repeatedly.
     pub fn stop(&mut self) {
+        if let Some(pid) = self.pid() {
+            self.logger.debug(format!("Stopping mongod (pid {pid})"));
+        }
         for (name, proc) in [
             ("mongod", self.child.take()),
             ("watcher", self.watcher.take()),

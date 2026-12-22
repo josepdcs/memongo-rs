@@ -109,6 +109,162 @@ mod with_fake_mongod {
             .startup_timeout(Duration::from_secs(3))
     }
 
+    #[cfg(feature = "tokio")]
+    mod with_tokio_feature {
+        use super::*;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        // mongod becomes ready after 1 s; meanwhile a ticker task must keep
+        // running on the same runtime, proving start_async does not block it.
+        async fn start_does_not_block_runtime() {
+            let (_d, bin) =
+                fake_mongod("sleep 1; echo 'waiting for connections on port 4545'; exec sleep 30");
+            let ticks = Arc::new(AtomicU32::new(0));
+            let t = ticks.clone();
+            let ticker = tokio::spawn(async move {
+                loop {
+                    t.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            });
+            let server = opts(bin).start_async().await.unwrap();
+            ticker.abort();
+            assert_eq!(server.port(), 4545);
+            assert!(
+                ticks.load(Ordering::SeqCst) >= 5,
+                "runtime was blocked: {} ticks",
+                ticks.load(Ordering::SeqCst)
+            );
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn start_async_on_current_thread_runtime() {
+            start_does_not_block_runtime().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+        async fn start_async_on_multi_thread_runtime() {
+            // The test body runs on the `block_on` thread, not on the worker:
+            // spawn it so that it shares the only worker with the ticker.
+            tokio::spawn(start_does_not_block_runtime()).await.unwrap();
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn start_async_reports_errors() {
+            let (_d, bin) = fake_mongod("echo 'addr already in use'; exec sleep 30");
+            let err = memongo::start_with_options_async(opts(bin))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::Startup(_)), "{err}");
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn start_async_without_any_source_fails() {
+            if std::env::var_os("MEMONGO_MONGOD_BIN").is_some()
+                || std::env::var_os("MEMONGO_DOWNLOAD_URL").is_some()
+            {
+                return;
+            }
+            let err = Options::default().start_async().await.unwrap_err();
+            assert!(matches!(err, Error::MissingVersion), "{err}");
+        }
+
+        // The startup thread has already sent the Server, but the caller's
+        // future is dropped before receiving it: the Server must be stopped
+        // off the caller's thread, since stopping blocks.
+        #[test]
+        fn cancelled_after_send_stops_off_thread() {
+            use std::future::Future;
+            use std::sync::Condvar;
+            use std::task::{Context, Wake, Waker};
+
+            // Records when the future is woken, i.e. when the result is sent.
+            #[derive(Default)]
+            struct Woken(Mutex<bool>, Condvar);
+            impl Wake for Woken {
+                fn wake(self: Arc<Self>) {
+                    *self.0.lock().unwrap() = true;
+                    self.1.notify_all();
+                }
+            }
+
+            let dir = tempfile::tempdir().unwrap();
+            let gate = dir.path().join("gate");
+            // mongod only reports it is ready once the test opens the gate.
+            let (_d, bin) = fake_mongod(&format!(
+                "while [ ! -e {} ]; do sleep 0.05; done\n\
+                 echo 'waiting for connections on port 4747'; exec sleep 30",
+                gate.display()
+            ));
+            let stop_threads = Arc::new(Mutex::new(Vec::<String>::new()));
+            let sink = stop_threads.clone();
+            let mut o = opts(bin);
+            o.logger = Some(Logger::with_sink(LogLevel::Debug, move |l| {
+                if l.contains("Stopping mongod") {
+                    let name = std::thread::current().name().unwrap_or("?").to_string();
+                    sink.lock().unwrap().push(name);
+                }
+            }));
+
+            let woken = Arc::new(Woken::default());
+            let waker = Waker::from(woken.clone());
+            let mut fut = Box::pin(o.start_async());
+            // Startup cannot complete before the gate opens: always pending.
+            assert!(
+                fut.as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            std::fs::write(&gate, "").unwrap();
+
+            // Wait until the result has been sent, without receiving it.
+            let (sent, _) = woken
+                .1
+                .wait_timeout_while(woken.0.lock().unwrap(), Duration::from_secs(10), |w| !*w)
+                .unwrap();
+            assert!(*sent, "startup did not complete");
+            drop(sent);
+            drop(fut);
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while stop_threads.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(*stop_threads.lock().unwrap(), ["memongo-cleanup"]);
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn dropped_start_future_still_cleans_up() {
+            let dir = tempfile::tempdir().unwrap();
+            let pid_file = dir.path().join("pid");
+            let (_d, bin) = fake_mongod(&format!(
+                "echo $$ > {}; sleep 1; echo 'waiting for connections on port 4646'; exec sleep 30",
+                pid_file.display()
+            ));
+            let fut = opts(bin).start_async();
+            // Cancel the start while mongod is still starting up.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(300), fut)
+                    .await
+                    .is_err()
+            );
+            let pid = std::fs::read_to_string(&pid_file).unwrap();
+            let alive = || {
+                std::process::Command::new("kill")
+                    .args(["-0", pid.trim()])
+                    .status()
+                    .unwrap()
+                    .success()
+            };
+            // Startup finishes in the background, then the Server is dropped.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while alive() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert!(!alive(), "mongod {} still running", pid.trim());
+        }
+    }
+
     #[test]
     fn server_exposes_port_and_uris() {
         let (_d, bin) = fake_mongod("echo 'waiting for connections on port 4343'; exec sleep 30");
