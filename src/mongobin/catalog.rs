@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use regex::Regex;
@@ -138,11 +138,10 @@ impl Catalog {
 
     /// The newest release matching `spec` whose `url_for` (the URL memongo
     /// would download on this host) is listed.
-    fn pick(&self, spec: VersionSpec, url_for: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    fn pick(&self, spec: VersionSpec, url_for: &dyn Fn(&str) -> Option<String>) -> Option<Version> {
         self.0.iter().rev().find_map(|(&v, urls)| {
-            let version = format_version(v);
-            let url = url_for(&version)?;
-            (spec.matches(v) && urls.contains(&url)).then_some(version)
+            let url = url_for(&format_version(v))?;
+            (spec.matches(v) && urls.contains(&url)).then_some(v)
         })
     }
 
@@ -205,8 +204,11 @@ pub(crate) fn resolve_version(
     )
 }
 
-static RESOLVED: LazyLock<Mutex<HashMap<(String, PathBuf), String>>> =
-    LazyLock::new(Default::default);
+/// Resolutions per `(version, cache dir)`. Each entry is locked while it is
+/// being resolved, so concurrent first callers wait for one result instead
+/// of resolving independently (and possibly differently).
+type Resolved = Mutex<HashMap<(String, PathBuf), Arc<Mutex<Option<String>>>>>;
+static RESOLVED: LazyLock<Resolved> = LazyLock::new(Default::default);
 
 /// [`resolve_version`] with injectable catalog URLs, URL derivation and
 /// existence check, for tests.
@@ -232,12 +234,14 @@ fn resolve_with(
     if spec == VersionSpec::Exact {
         return Ok(version.to_string());
     }
-    let memo_key = (version.to_string(), cache_dir.to_path_buf());
-    if let Some(v) = RESOLVED
+    let entry = RESOLVED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .get(&memo_key)
-    {
+        .entry((version.to_string(), cache_dir.to_path_buf()))
+        .or_default()
+        .clone();
+    let mut memo = entry.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(v) = &*memo {
         return Ok(v.clone());
     }
 
@@ -253,10 +257,7 @@ fn resolve_with(
     logger.info(format!(
         "Resolved MongoDB version \"{version}\" to {resolved}"
     ));
-    RESOLVED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(memo_key, resolved.clone());
+    *memo = Some(resolved.clone());
     Ok(resolved)
 }
 
@@ -269,6 +270,7 @@ fn resolve_uncached(
     url_for: &dyn Fn(&str) -> Option<String>,
     exists: &dyn Fn(&str, Duration) -> bool,
 ) -> Option<String> {
+    let mut best: Option<Version> = None;
     let mut candidates = Vec::new();
     let mut any_catalog = false;
     for source in sources {
@@ -276,29 +278,37 @@ fn resolve_uncached(
             continue;
         };
         any_catalog = true;
-        if let Some(v) = catalog.pick(spec, url_for) {
-            return Some(v);
+        best = best.max(catalog.pick(spec, url_for));
+        // Newer matching releases without a build for this host: a more
+        // complete catalog may list one (e.g. an older patch of a newer
+        // series), so the match so far is only a lower bound.
+        let newer: Vec<Version> = catalog.versions(spec).filter(|&v| Some(v) > best).collect();
+        if newer.is_empty() && best.is_some() {
+            break;
         }
-        candidates.extend(catalog.versions(spec));
+        candidates.extend(newer);
+    }
+    if let Some(v) = best {
+        return Some(format_version(v));
     }
 
     // The catalogs do not list every build that exists: check the newest
     // candidates directly.
-    if any_catalog {
-        candidates.sort_unstable_by(|a, b| b.cmp(a));
-        candidates.dedup();
-        for v in candidates.into_iter().take(PROBES) {
-            let version = format_version(v);
-            if let Some(url) = url_for(&version)
-                && exists(&url, timeout)
-            {
-                return Some(version);
-            }
+    candidates.sort_unstable_by(|a, b| b.cmp(a));
+    candidates.dedup();
+    for v in candidates.into_iter().take(PROBES) {
+        let version = format_version(v);
+        if let Some(url) = url_for(&version)
+            && exists(&url, timeout)
+        {
+            return Some(version);
         }
-        return None;
     }
 
-    logger.warn("MongoDB's catalog is unreachable; looking for a cached mongod binary");
+    // Last resort, e.g. offline with a stale catalog lacking that series.
+    if !any_catalog {
+        logger.warn("MongoDB's catalog is unreachable; looking for a cached mongod binary");
+    }
     newest_cached_binary(spec, cache_dir, url_for)
 }
 
@@ -413,7 +423,11 @@ fn save_index(path: &Path, catalog: &Catalog, etag: Option<&str>) -> std::io::Re
     let dir = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    catalog.write_index(&mut std::io::BufWriter::new(tmp.as_file_mut()), etag)?;
+    let mut w = std::io::BufWriter::new(tmp.as_file_mut());
+    catalog.write_index(&mut w, etag)?;
+    // Surface write errors (e.g. a full disk) before replacing the old index.
+    w.flush()?;
+    drop(w);
     tmp.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
@@ -442,7 +456,6 @@ mod tests {
     use crate::logger::LogLevel;
     use std::cell::RefCell;
     use std::net::TcpListener;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const T: Duration = Duration::from_secs(10);
@@ -526,7 +539,10 @@ mod tests {
     #[test]
     fn picks_the_newest_release_with_a_build_for_this_host() {
         let c = catalog(FIXTURE);
-        let pick = |spec: &str, host| c.pick(VersionSpec::parse(spec).unwrap(), &on(host));
+        let pick = |spec: &str, host| {
+            c.pick(VersionSpec::parse(spec).unwrap(), &on(host))
+                .map(format_version)
+        };
         assert_eq!(pick("8.0", "u2404").as_deref(), Some("8.0.40"));
         assert_eq!(pick("8", "u2404").as_deref(), Some("8.0.40"));
         assert_eq!(pick("latest", "u2404").as_deref(), Some("9.0.9"));
@@ -557,32 +573,45 @@ mod tests {
     /// Serves `body` (with an ETag) to every request; answers 304 to
     /// matching `If-None-Match`. Counts full responses.
     fn serve(name: &str, body: String) -> (String, Arc<AtomicUsize>) {
+        serve_seq(name, vec![body], Duration::ZERO)
+    }
+
+    /// Like `serve`, but the n-th full response is `bodies[n]` (the last one
+    /// repeats), sent after `delay`.
+    fn serve_seq(name: &str, bodies: Vec<String>, delay: Duration) -> (String, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let served = Arc::new(AtomicUsize::new(0));
         let count = served.clone();
+        let bodies = Arc::new(bodies);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
-                let mut stream = stream.unwrap();
-                let mut req = String::new();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
-                        break;
+                let (count, bodies) = (count.clone(), bodies.clone());
+                std::thread::spawn(move || {
+                    let mut stream = stream.unwrap();
+                    let mut req = String::new();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                            break;
+                        }
+                        req.push_str(&line);
                     }
-                    req.push_str(&line);
-                }
-                let resp = if req.to_lowercase().contains("if-none-match: \"v1\"") {
-                    "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 0\r\n\r\n".into()
-                } else {
-                    count.fetch_add(1, Ordering::SeqCst);
-                    format!(
-                        "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: {}\r\n\r\n{body}",
-                        body.len()
-                    )
-                };
-                let _ = stream.write_all(resp.as_bytes());
+                    let resp = if req.to_lowercase().contains("if-none-match: \"v0\"") {
+                        "HTTP/1.1 304 Not Modified\r\nETag: \"v0\"\r\nContent-Length: 0\r\n\r\n"
+                            .into()
+                    } else {
+                        let n = count.fetch_add(1, Ordering::SeqCst);
+                        let body = &bodies[n.min(bodies.len() - 1)];
+                        format!(
+                            "HTTP/1.1 200 OK\r\nETag: \"v{n}\"\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
+                    std::thread::sleep(delay);
+                    let _ = stream.write_all(resp.as_bytes());
+                });
             }
         });
         (format!("http://{addr}/{name}.json"), served)
@@ -759,6 +788,130 @@ mod tests {
             &no_probe,
         );
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn concurrent_first_callers_get_the_same_version() {
+        // The catalog changes between the two downloads it would serve.
+        let (source, served) = serve_seq(
+            "current",
+            vec![
+                json(&[("8.0.5", true, &["u2404"])]),
+                json(&[("8.0.40", true, &["u2404"])]),
+            ],
+            Duration::from_millis(300),
+        );
+        let cache = tempfile::tempdir().unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let results: Vec<String> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        resolve_with(
+                            "8.0",
+                            cache.path(),
+                            T,
+                            &silent(),
+                            &[&source],
+                            &on("u2404"),
+                            &no_probe,
+                        )
+                        .unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(results[0], results[1]);
+        assert_eq!(served.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_newer_series_in_the_full_catalog_wins() {
+        // current.json: the newest 8.0 patch has no build for this host...
+        let (current, _) = serve_seq(
+            "current",
+            vec![json(&[
+                ("8.0.40", true, &["other"]),
+                ("7.0.14", true, &["u2004"]),
+            ])],
+            Duration::ZERO,
+        );
+        // ...but an older 8.0 patch in full.json does.
+        let (full, full_served) = serve_seq(
+            "full",
+            vec![json(&[
+                ("8.0.40", true, &["other"]),
+                ("8.0.5", true, &["u2004"]),
+                ("7.0.14", true, &["u2004"]),
+            ])],
+            Duration::ZERO,
+        );
+        let cache = tempfile::tempdir().unwrap();
+        let resolve = |v: &str| {
+            resolve_with(
+                v,
+                cache.path(),
+                T,
+                &silent(),
+                &[&current, &full],
+                &on("u2004"),
+                &no_probe,
+            )
+            .unwrap()
+        };
+        assert_eq!(resolve("latest"), "8.0.5");
+        assert_eq!(resolve("8"), "8.0.5");
+        assert_eq!(full_served.load(Ordering::SeqCst), 1);
+
+        // When the first catalog's match is the newest candidate, the full
+        // catalog is not needed.
+        let (only_current, _) = serve_seq(
+            "current",
+            vec![json(&[("8.0.40", true, &["u2404"])])],
+            Duration::ZERO,
+        );
+        let (unused_full, unused) = serve_seq("full", vec![json(FIXTURE)], Duration::ZERO);
+        let cache = tempfile::tempdir().unwrap();
+        let v = resolve_with(
+            "latest",
+            cache.path(),
+            T,
+            &silent(),
+            &[&only_current, &unused_full],
+            &on("u2404"),
+            &no_probe,
+        );
+        assert_eq!(v.unwrap(), "8.0.40");
+        assert_eq!(unused.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn cached_binaries_are_the_last_resort_even_with_a_catalog() {
+        // Offline with a cached current.json that lacks 4.2, and a cached
+        // 4.2.25 binary.
+        let cache = tempfile::tempdir().unwrap();
+        let current = "http://127.0.0.1:9/current.json";
+        let full = "http://127.0.0.1:9/full.json";
+        save_index(&index_path(cache.path(), current), &catalog(FIXTURE), None).unwrap();
+        let host = on("u1804");
+        let dir = cache
+            .path()
+            .join(directory_name_for_url(&host("4.2.25").unwrap()).unwrap());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("mongod"), "").unwrap();
+
+        let v = resolve_with(
+            "4.2",
+            cache.path(),
+            T,
+            &silent(),
+            &[current, full],
+            &host,
+            &no_probe,
+        );
+        assert_eq!(v.unwrap(), "4.2.25");
     }
 
     #[test]
