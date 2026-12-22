@@ -1,0 +1,33 @@
+.github/workflows/ci.yml
+  s_f1e595d860562b::t_130c18ff6723d5 88-89
+examples/shared.rs
+  s_f1e595d860562b::t_8d6b17318c5179 1-34
+src/lib.rs
+  s_f1e595d860562b::t_cb7a1b26484ae9 20-34,68,77-79
+src/monitor.rs
+  s_f1e595d860562b::t_0c356ede0fcda3 1,6-16,18-22,25-30,40-85,88-97
+src/options.rs
+  s_f1e595d860562b::t_23ab47fa0c0e92 102-121
+src/server.rs
+  s_f1e595d860562b::t_3e8bd8a5edf65c 312-317
+src/shared.rs
+  s_f1e595d860562b::t_b4ed44ec569d5d 1-148
+tests/shared.rs
+  s_f1e595d860562b::t_01acde3000b11c 1-163
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "92ca6bf4d5ddcced1603a435f4cc94ad0c8e5153",
+  "prompts": {},
+  "sessions": {
+    "s_f1e595d860562b": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "bdef4468-09b6-4b20-b55a-2cb125ed2ed2",
+        "model": "claude-opus-5.5"
+      },
+      "human_author": "Josep Damià Carbonell Seguí <josepdcs@ext.inditex.com>"
+    }
+  }
+}
