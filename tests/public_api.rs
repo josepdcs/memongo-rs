@@ -174,14 +174,27 @@ mod with_fake_mongod {
         // off the caller's thread, since stopping blocks.
         #[test]
         fn cancelled_after_send_stops_off_thread() {
-            use std::future::{Future, poll_fn};
-            use std::task::Poll;
+            use std::future::Future;
+            use std::sync::Condvar;
+            use std::task::{Context, Wake, Waker};
+
+            // Records when the future is woken, i.e. when the result is sent.
+            #[derive(Default)]
+            struct Woken(Mutex<bool>, Condvar);
+            impl Wake for Woken {
+                fn wake(self: Arc<Self>) {
+                    *self.0.lock().unwrap() = true;
+                    self.1.notify_all();
+                }
+            }
 
             let dir = tempfile::tempdir().unwrap();
-            let pid_file = dir.path().join("pid");
+            let gate = dir.path().join("gate");
+            // mongod only reports it is ready once the test opens the gate.
             let (_d, bin) = fake_mongod(&format!(
-                "echo $$ > {}; echo 'waiting for connections on port 4747'; exec sleep 30",
-                pid_file.display()
+                "while [ ! -e {} ]; do sleep 0.05; done\n\
+                 echo 'waiting for connections on port 4747'; exec sleep 30",
+                gate.display()
             ));
             let stop_threads = Arc::new(Mutex::new(Vec::<String>::new()));
             let sink = stop_threads.clone();
@@ -193,25 +206,25 @@ mod with_fake_mongod {
                 }
             }));
 
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .build()
+            let woken = Arc::new(Woken::default());
+            let waker = Waker::from(woken.clone());
+            let mut fut = Box::pin(o.start_async());
+            // Startup cannot complete before the gate opens: always pending.
+            assert!(
+                fut.as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            std::fs::write(&gate, "").unwrap();
+
+            // Wait until the result has been sent, without receiving it.
+            let (sent, _) = woken
+                .1
+                .wait_timeout_while(woken.0.lock().unwrap(), Duration::from_secs(10), |w| !*w)
                 .unwrap();
-            rt.block_on(async {
-                let mut fut = std::pin::pin!(o.start_async());
-                // Poll once to launch the startup thread, then stop polling.
-                poll_fn(|cx| {
-                    assert!(fut.as_mut().poll(cx).is_pending());
-                    Poll::Ready(())
-                })
-                .await;
-                // Let startup finish and send the Server without receiving it.
-                let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                while !pid_file.exists() && std::time::Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                std::thread::sleep(Duration::from_millis(500));
-                // `fut` is dropped at the end of this block.
-            });
+            assert!(*sent, "startup did not complete");
+            drop(sent);
+            drop(fut);
 
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             while stop_threads.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
