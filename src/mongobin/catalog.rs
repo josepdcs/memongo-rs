@@ -288,12 +288,11 @@ fn resolve_uncached(
         }
         candidates.extend(newer);
     }
-    if let Some(v) = best {
-        return Some(format_version(v));
-    }
 
     // The catalogs do not list every build that exists: check the newest
-    // candidates directly.
+    // candidates newer than the best match directly, keeping that match as
+    // the fallback.
+    candidates.retain(|&v| Some(v) > best);
     candidates.sort_unstable_by(|a, b| b.cmp(a));
     candidates.dedup();
     for v in candidates.into_iter().take(PROBES) {
@@ -303,6 +302,9 @@ fn resolve_uncached(
         {
             return Some(version);
         }
+    }
+    if let Some(v) = best {
+        return Some(format_version(v));
     }
 
     // Last resort, e.g. offline with a stale catalog lacking that series.
@@ -849,6 +851,7 @@ mod tests {
             Duration::ZERO,
         );
         let cache = tempfile::tempdir().unwrap();
+        // 8.0.40 is probed for this host and does not exist.
         let resolve = |v: &str| {
             resolve_with(
                 v,
@@ -857,7 +860,7 @@ mod tests {
                 &silent(),
                 &[&current, &full],
                 &on("u2004"),
-                &no_probe,
+                &|_, _| false,
             )
             .unwrap()
         };
@@ -885,6 +888,33 @@ mod tests {
         );
         assert_eq!(v.unwrap(), "8.0.40");
         assert_eq!(unused.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn newer_builds_missing_from_the_catalogs_are_probed() {
+        // Both catalogs list 8.0.5 for this host but omit its 8.0.40 build,
+        // which exists.
+        let listed = json(&[("8.0.40", true, &["other"]), ("8.0.5", true, &["u2004"])]);
+        let (current, _) = serve_seq("current", vec![listed.clone()], Duration::ZERO);
+        let (full, _) = serve_seq("full", vec![listed], Duration::ZERO);
+        let cache = tempfile::tempdir().unwrap();
+        let probed = RefCell::new(Vec::new());
+        let exists = |u: &str, _: Duration| {
+            probed.borrow_mut().push(u.to_string());
+            u.contains("8.0.40")
+        };
+        let v = resolve_with(
+            "8.0",
+            cache.path(),
+            T,
+            &silent(),
+            &[&current, &full],
+            &on("u2004"),
+            &exists,
+        );
+        assert_eq!(v.unwrap(), "8.0.40");
+        // Only candidates newer than the listed match are probed.
+        assert_eq!(*probed.borrow(), [url("u2004", "8.0.40")]);
     }
 
     #[test]

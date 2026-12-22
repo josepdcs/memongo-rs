@@ -179,8 +179,11 @@ pub(crate) fn start_blocking(mut opts: Options) -> Result<Server> {
     // version detection, every launch attempt and replica set setup.
     let deadline = Instant::now() + opts.startup_timeout;
 
-    // Unknown, or partial (`"8.0"`) with a local binary or custom URL.
+    // Unknown, or partial (`"8.0"`) with a local binary or custom URL. A
+    // partial version is dropped first: if detection fails, the
+    // unknown-version fallback (wiredTiger) applies, not the series' engine.
     if !crate::mongobin::catalog::is_exact(&opts.mongo_version) {
+        opts.mongo_version.clear();
         match detect_version(&bin_path, deadline) {
             Some(v) => {
                 logger.debug(format!("Detected mongod version {v}"));
@@ -881,6 +884,17 @@ mod tests {
                 assert_eq!(s.version(), version);
                 drop(s);
             }
+        }
+
+        #[test]
+        fn undetectable_partial_version_falls_back_to_wiredtiger() {
+            // "6.0" alone would select ephemeralForTest, which 7.0+ lacks.
+            let dir = tempfile::tempdir().unwrap();
+            let bin = fake_args_mongod(dir.path(), "garbage");
+            let s = start_with_options(opts(bin).mongo_version("6.0")).unwrap();
+            let args = fs::read_to_string(dir.path().join("args")).unwrap();
+            assert!(args.contains("--storageEngine wiredTiger"), "{args}");
+            assert_eq!(s.version(), None);
         }
 
         #[test]
