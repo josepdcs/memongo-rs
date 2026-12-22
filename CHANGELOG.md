@@ -6,6 +6,43 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-22
+
+### Added
+
+- **Partial versions**: `"8.0"`, `"8"` and `"latest"` resolve to the newest
+  release with a build for the current OS, distro and architecture, using
+  MongoDB's download catalog. `current.json` is tried first, then `full.json`.
+  Catalogs are cached as compact indexes in the cache directory and revalidated
+  daily with their ETag. When offline, the last cached catalog or the newest
+  matching cached binary is used. Exact versions need no catalog
+  ([#6](https://github.com/josepdcs/memongo-rs/issues/6)).
+- **Shared servers**: `memongo::shared`, `shared_with_options` and
+  `Options::start_shared` return a `&'static Server` started once per test
+  process. There is one shared server per configuration. Concurrent callers
+  share the in-flight start, including its error, and a crashed server is
+  replaced on the next call
+  ([#5](https://github.com/josepdcs/memongo-rs/issues/5)).
+- **Async API** behind the optional `tokio` feature: `start_async`,
+  `start_with_options_async`, `shared_async`, `shared_with_options_async`,
+  `Options::start_async` and `Options::start_shared_async`. They do not block
+  the runtime, work on any runtime flavor and clean up if the future is
+  dropped ([#4](https://github.com/josepdcs/memongo-rs/issues/4)).
+- `Server::version()`: the exact MongoDB version running.
+- `Server::is_running()`: whether mongod is still running; it detects crashes.
+- New examples: `shared` and `async`.
+
+### Changed
+
+- The watcher process now also removes the data directory and keyfile when
+  the test process exits, even if it is killed. It waits for EOF on a pipe
+  instead of polling the parent PID, and runs in its own process group, so
+  Ctrl-C or a test runner timeout cannot stop it before cleanup.
+- A partial version used with `mongod_bin` or `download_url` is replaced by
+  the version detected with `mongod --version`.
+- All internal threads are named (`memongo-start`, `memongo-stdout`, ...).
+- mongod output with invalid UTF-8 is still relayed to the logger.
+
 ## [0.2.0] - 2026-12-21
 
 ### Added
@@ -61,6 +98,7 @@ Initial release: a Rust port of
 - Configurable `download_timeout` (default 10 minutes) plus a 60 s inactivity
   limit; `startup_timeout` also bounds replica set initiation.
 
-[Unreleased]: https://github.com/josepdcs/memongo-rs/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/josepdcs/memongo-rs/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/josepdcs/memongo-rs/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/josepdcs/memongo-rs/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/josepdcs/memongo-rs/releases/tag/v0.1.0

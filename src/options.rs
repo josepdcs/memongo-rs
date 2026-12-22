@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::error::{Error, Result};
 use crate::logger::{LogLevel, Logger};
-use crate::mongobin;
+use crate::mongobin::{self, catalog};
 
 /// Configuration options for a launched MongoDB binary.
 ///
@@ -47,9 +47,12 @@ pub struct Options {
     /// location (`MEMONGO_CACHE_PATH`, `$XDG_CACHE_HOME/memongo`, ...).
     pub cache_path: Option<PathBuf>,
 
-    /// Version of MongoDB to download (e.g. `"8.0.4"`) if `download_url` and
-    /// `mongod_bin` are not given. It also selects the storage engine; when
-    /// empty, it is detected by running `mongod --version`.
+    /// Version of MongoDB to download if `download_url` and `mongod_bin` are
+    /// not given: an exact release (`"8.0.4"`), a series (`"8.0"`, `"8"`) or
+    /// `"latest"`, which resolve to the newest release with a build for this
+    /// system (see the [crate docs](crate#versions)). It also selects the
+    /// storage engine; when empty, or partial with a local binary, it is
+    /// detected by running `mongod --version`.
     pub mongo_version: String,
 
     /// If given, mongod is downloaded from this URL instead of the
@@ -80,6 +83,14 @@ pub struct Options {
 
     /// Pass `--auth` to mongod.
     pub auth: bool,
+}
+
+/// Whether [`Options::resolve`] resolves partial versions, which may need
+/// network access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Versions {
+    Resolve,
+    Keep,
 }
 
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -205,17 +216,16 @@ impl Options {
     /// Resolves environment variables and defaults. Returns whether the port
     /// was picked automatically (and may therefore be retried on collision).
     pub(crate) fn fill_defaults(&mut self) -> Result<bool> {
-        self.resolve(&env)?;
-        let auto_port = self.port == 0;
-        if auto_port {
-            self.port = get_free_port().map_err(Error::FreePort)?;
-        }
-
         if self.startup_timeout.is_zero() {
             self.startup_timeout = DEFAULT_STARTUP_TIMEOUT;
         }
         if self.download_timeout.is_zero() {
             self.download_timeout = mongobin::DEFAULT_DOWNLOAD_TIMEOUT;
+        }
+        self.resolve(&env, Versions::Resolve)?;
+        let auto_port = self.port == 0;
+        if auto_port {
+            self.port = get_free_port().map_err(Error::FreePort)?;
         }
         Ok(auto_port)
     }
@@ -224,7 +234,15 @@ impl Options {
     /// the options, the environment or the defaults) and the port from
     /// `MEMONGO_MONGOD_PORT`. Port 0 stays 0 ("any free port"). `env` looks up
     /// environment variables; it is a parameter so that tests can fake it.
-    pub(crate) fn resolve(&mut self, env: &dyn Fn(&str) -> Option<String>) -> Result<()> {
+    ///
+    /// When mongod is downloaded, a partial `mongo_version` (`"8.0"`, `"9"`,
+    /// `"latest"`) is resolved to an exact release, unless `versions` is
+    /// [`Versions::Keep`]; the download URL is then left unset.
+    pub(crate) fn resolve(
+        &mut self,
+        env: &dyn Fn(&str) -> Option<String>,
+        versions: Versions,
+    ) -> Result<()> {
         if self.mongod_bin.is_none() {
             self.mongod_bin = env("MEMONGO_MONGOD_BIN").map(PathBuf::from);
         }
@@ -239,6 +257,23 @@ impl Options {
                 None => match env("MEMONGO_DOWNLOAD_URL") {
                     Some(url) => Some(url),
                     None if self.mongo_version.is_empty() => return Err(Error::MissingVersion),
+                    None if !catalog::is_exact(&self.mongo_version) => match versions {
+                        Versions::Keep => None,
+                        Versions::Resolve => {
+                            let cache = self.cache_path.as_deref().expect("set above");
+                            let timeout = match self.download_timeout {
+                                t if t.is_zero() => mongobin::DEFAULT_DOWNLOAD_TIMEOUT,
+                                t => t,
+                            };
+                            self.mongo_version = catalog::resolve_version(
+                                &self.mongo_version,
+                                cache,
+                                timeout,
+                                &self.get_logger(),
+                            )?;
+                            Some(derived_download_url(&self.mongo_version)?)
+                        }
+                    },
                     None => Some(derived_download_url(&self.mongo_version)?),
                 },
             };

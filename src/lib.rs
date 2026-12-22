@@ -17,6 +17,14 @@
 //! # }
 //! ```
 //!
+//! # Versions
+//!
+//! Ask for an exact release (`"8.0.4"`), a series (`"8.0"`, `"8"`) or
+//! `"latest"`. Series and `"latest"` resolve, once per process, to the newest
+//! release with a build for this OS, distro and architecture, using MongoDB's
+//! download catalog (cached, and usable offline). [`Server::version`] tells
+//! which release is running.
+//!
 //! # Sharing a server between tests
 //!
 //! Starting mongod once per test is the safest option but slow for large
@@ -51,7 +59,7 @@
 )]
 //!
 //! ```toml
-//! memongo = { version = "0.2", features = ["tokio"] }
+//! memongo = { version = "0.3", features = ["tokio"] }
 //! ```
 //!
 //! Only Linux and macOS are supported.

@@ -136,7 +136,7 @@ pub fn get_or_download_mongod(
     Ok(mongod_path)
 }
 
-fn http_client() -> Result<reqwest::blocking::Client> {
+pub(crate) fn http_client() -> Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
         .timeout(INACTIVITY_TIMEOUT)
         .connect_timeout(CONNECT_TIMEOUT)
@@ -145,10 +145,21 @@ fn http_client() -> Result<reqwest::blocking::Client> {
 }
 
 /// Fails reads with `TimedOut` once `deadline` has passed.
-struct DeadlineReader<R> {
+pub(crate) struct DeadlineReader<R> {
     inner: R,
     deadline: Instant,
     timeout: Duration,
+}
+
+impl<R> DeadlineReader<R> {
+    /// Reads from `inner` for at most `timeout` from now.
+    pub(crate) fn new(inner: R, timeout: Duration) -> Self {
+        DeadlineReader {
+            inner,
+            deadline: Instant::now() + timeout,
+            timeout,
+        }
+    }
 }
 
 impl<R: Read> Read for DeadlineReader<R> {

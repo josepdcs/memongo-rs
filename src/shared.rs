@@ -31,8 +31,9 @@ impl Key {
     fn new(o: &Options, env: &dyn Fn(&str) -> Option<String>) -> Key {
         let mut r = o.clone();
         // A resolution error (e.g. no version) is reported when starting;
-        // key by whatever could be resolved.
-        let _ = r.resolve(env);
+        // key by whatever could be resolved. Partial versions ("8.0") are
+        // keyed as given: resolving them may need the network.
+        let _ = r.resolve(env, options::Versions::Keep);
         // The download source and cache only matter without a local binary.
         let local = r.mongod_bin.is_some();
         Key {
@@ -467,6 +468,18 @@ mod tests {
                     .cache_path("/c")
                     .download_url("https://x/m.tgz")
             )
+        );
+    }
+
+    #[test]
+    fn key_keeps_partial_versions_without_network_access() {
+        // Resolving "8.0" may need MongoDB's catalog: keyed as given instead.
+        let key = key_with(&[("XDG_CACHE_HOME", "/cache")], &Options::new("8.0"));
+        assert_eq!(key.mongo_version, "8.0");
+        assert_eq!(key.download_url, None);
+        assert_ne!(
+            key_with(&[], &Options::new("8.0").cache_path("/c")),
+            key_with(&[], &Options::new("latest").cache_path("/c"))
         );
     }
 
