@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::net::TcpListener;
 use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::error::{Error, Result};
@@ -82,7 +84,7 @@ pub struct Options {
 
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn env(name: &str) -> Option<String> {
+pub(crate) fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
@@ -97,6 +99,26 @@ impl Options {
     /// [`start_with_options`](crate::start_with_options).
     pub fn start(self) -> Result<crate::Server> {
         crate::start_with_options(self)
+    }
+
+    /// Returns a server with these options shared by every caller in this
+    /// process, starting it on first use. Same as
+    /// [`shared_with_options`](crate::shared_with_options).
+    ///
+    /// ```no_run
+    /// let server = memongo::Options::new("8.0.4").replica_set(true).start_shared()?;
+    /// # Ok::<(), memongo::Error>(())
+    /// ```
+    pub fn start_shared(self) -> Result<&'static crate::Server> {
+        crate::shared_with_options(self)
+    }
+
+    /// Async version of [`Options::start_shared`]. Same as
+    /// [`shared_with_options_async`](crate::shared_with_options_async).
+    #[cfg(feature = "tokio")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "tokio")))]
+    pub async fn start_shared_async(self) -> Result<&'static crate::Server> {
+        crate::shared_with_options_async(self).await
     }
 
     /// Async version of [`Options::start`]. Same as
@@ -183,32 +205,7 @@ impl Options {
     /// Resolves environment variables and defaults. Returns whether the port
     /// was picked automatically (and may therefore be retried on collision).
     pub(crate) fn fill_defaults(&mut self) -> Result<bool> {
-        if self.mongod_bin.is_none() {
-            self.mongod_bin = env("MEMONGO_MONGOD_BIN").map(PathBuf::from);
-        }
-        if self.mongod_bin.is_none() {
-            // No local binary: we need a cache path and a download URL.
-            if self.cache_path.is_none() {
-                self.cache_path = Some(default_cache_path());
-            }
-
-            self.download_url = match self.download_url.take().filter(|u| !u.is_empty()) {
-                Some(url) => Some(url),
-                None => match env("MEMONGO_DOWNLOAD_URL") {
-                    Some(url) => Some(url),
-                    None if self.mongo_version.is_empty() => return Err(Error::MissingVersion),
-                    None => Some(mongobin::make_download_spec(&self.mongo_version)?.download_url()),
-                },
-            };
-        }
-
-        if self.port == 0
-            && let Some(p) = env("MEMONGO_MONGOD_PORT")
-        {
-            self.port = p
-                .parse()
-                .map_err(|e: std::num::ParseIntError| Error::InvalidPortEnv(e.to_string()))?;
-        }
+        self.resolve(&env)?;
         let auto_port = self.port == 0;
         if auto_port {
             self.port = get_free_port().map_err(Error::FreePort)?;
@@ -221,6 +218,40 @@ impl Options {
             self.download_timeout = mongobin::DEFAULT_DOWNLOAD_TIMEOUT;
         }
         Ok(auto_port)
+    }
+
+    /// Resolves where mongod comes from (binary, download URL and cache, from
+    /// the options, the environment or the defaults) and the port from
+    /// `MEMONGO_MONGOD_PORT`. Port 0 stays 0 ("any free port"). `env` looks up
+    /// environment variables; it is a parameter so that tests can fake it.
+    pub(crate) fn resolve(&mut self, env: &dyn Fn(&str) -> Option<String>) -> Result<()> {
+        if self.mongod_bin.is_none() {
+            self.mongod_bin = env("MEMONGO_MONGOD_BIN").map(PathBuf::from);
+        }
+        if self.mongod_bin.is_none() {
+            // No local binary: we need a cache path and a download URL.
+            if self.cache_path.is_none() {
+                self.cache_path = Some(default_cache_path(env));
+            }
+
+            self.download_url = match self.download_url.take().filter(|u| !u.is_empty()) {
+                Some(url) => Some(url),
+                None => match env("MEMONGO_DOWNLOAD_URL") {
+                    Some(url) => Some(url),
+                    None if self.mongo_version.is_empty() => return Err(Error::MissingVersion),
+                    None => Some(derived_download_url(&self.mongo_version)?),
+                },
+            };
+        }
+
+        if self.port == 0
+            && let Some(p) = env("MEMONGO_MONGOD_PORT")
+        {
+            self.port = p
+                .parse()
+                .map_err(|e: std::num::ParseIntError| Error::InvalidPortEnv(e.to_string()))?;
+        }
+        Ok(())
     }
 
     pub(crate) fn get_logger(&self) -> Logger {
@@ -242,19 +273,39 @@ impl Options {
     }
 }
 
-fn default_cache_path() -> PathBuf {
+fn default_cache_path(env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
     if let Some(p) = env("MEMONGO_CACHE_PATH") {
         return p.into();
     }
     if let Some(x) = env("XDG_CACHE_HOME") {
         return PathBuf::from(x).join("memongo");
     }
-    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    let home = PathBuf::from(env("HOME").unwrap_or_default());
     if std::env::consts::OS == "macos" {
         home.join("Library").join("Caches").join("memongo")
     } else {
         home.join(".cache").join("memongo")
     }
+}
+
+/// The download URL for `version` on this host, cached: deriving it reads
+/// `/etc/os-release`, which does not change while the process runs, and
+/// shared-server lookups resolve it on every call.
+fn derived_download_url(version: &str) -> Result<String> {
+    static CACHE: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
+    if let Some(url) = CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(version)
+    {
+        return Ok(url.clone());
+    }
+    let url = mongobin::make_download_spec(version)?.download_url();
+    CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(version.to_string(), url.clone());
+    Ok(url)
 }
 
 pub(crate) fn get_free_port() -> std::io::Result<u16> {
