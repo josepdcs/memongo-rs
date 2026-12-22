@@ -3,8 +3,9 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, LazyLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,8 @@ pub struct Server {
     logger: Logger,
     port: u16,
     replica_set: Option<String>,
+    /// Set when mongod closes its stdout, i.e. when it exits.
+    exited: Arc<AtomicBool>,
 }
 
 /// Runs a MongoDB server of the given version (e.g. `"8.0.4"`) with default
@@ -78,7 +81,10 @@ fn wiredtiger_only(version: &str) -> bool {
 pub fn start_with_options(opts: Options) -> Result<Server> {
     // The download and the replica set setup use blocking clients that would
     // panic if run on a thread driving an async runtime.
-    match thread::spawn(move || start_blocking(opts)).join() {
+    let start = thread::Builder::new()
+        .name("memongo-start".into())
+        .spawn(move || start_blocking(opts))?;
+    match start.join() {
         Ok(r) => r,
         Err(panic) => std::panic::resume_unwind(panic),
     }
@@ -136,6 +142,18 @@ impl Drop for Delivery {
                 .spawn(move || drop(server));
         }
     }
+}
+
+/// Like `thread::spawn`, but names the thread: unnamed threads would show
+/// up under their parent's name in debuggers and `/proc`.
+fn spawn_named<T: Send + 'static>(
+    name: &str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> thread::JoinHandle<T> {
+    thread::Builder::new()
+        .name(name.into())
+        .spawn(f)
+        .expect("failed to spawn thread")
 }
 
 fn start_blocking(mut opts: Options) -> Result<Server> {
@@ -197,7 +215,7 @@ fn detect_version(bin: &Path, deadline: Instant) -> Option<String> {
     // (e.g. a wrapper script leaving a background child behind).
     let mut stdout = child.stdout.take()?;
     let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
+    spawn_named("memongo-version", move || {
         let mut out = String::new();
         let _ = tx.send(stdout.read_to_string(&mut out).map(|_| out));
     });
@@ -298,13 +316,19 @@ fn launch(opts: &Options, bin_path: &Path, deadline: Instant, logger: &Logger) -
         logger: logger.clone(),
         port: opts.port,
         replica_set: None,
+        exited: Arc::default(),
     };
     let child = server.child.insert(
         child.map_err(|e| Error::Startup(format!("error running {}: {e}", bin_path.display())))?,
     );
 
     let (tx, rx) = mpsc::channel();
-    spawn_stdout_handler(child.stdout.take().expect("piped"), logger.clone(), tx);
+    spawn_stdout_handler(
+        child.stdout.take().expect("piped"),
+        logger.clone(),
+        tx,
+        server.exited.clone(),
+    );
     spawn_stderr_handler(child.stderr.take().expect("piped"), logger.clone());
 
     logger.debug("Started mongod; starting watcher");
@@ -355,7 +379,7 @@ fn write_keyfile(path: &Path) -> std::io::Result<()> {
 fn init_replica_set_within(port: u16, deadline: Instant, logger: &Logger) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let log = logger.clone();
-    thread::spawn(move || {
+    spawn_named("memongo-replica", move || {
         let _ = tx.send(init_replica_set(port, deadline, &log));
     });
     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -466,6 +490,12 @@ impl Server {
         self.replica_set.as_deref()
     }
 
+    /// Whether mongod is still running: `false` once [`stop`](Self::stop)
+    /// was called or if mongod exited on its own (e.g. it crashed).
+    pub fn is_running(&self) -> bool {
+        self.child.is_some() && !self.exited.load(Ordering::SeqCst)
+    }
+
     /// The OS process id of `mongod`, or `None` once stopped.
     pub fn pid(&self) -> Option<u32> {
         self.child.as_ref().map(Child::id)
@@ -567,8 +597,14 @@ impl StartupPatterns {
 /// Relays mongod's stdout to the logger and reports exactly one startup
 /// message (port or failure) on `tx`. Failures include mongod's last output
 /// lines to ease diagnosis.
-fn spawn_stdout_handler(stdout: impl Read + Send + 'static, log: Logger, tx: Sender<Startup>) {
-    thread::spawn(move || {
+/// Also sets `exited` once stdout is closed, which happens when mongod exits.
+fn spawn_stdout_handler(
+    stdout: impl Read + Send + 'static,
+    log: Logger,
+    tx: Sender<Startup>,
+    exited: Arc<AtomicBool>,
+) {
+    spawn_named("memongo-stdout", move || {
         let patterns = StartupPatterns::new();
         let mut recent = VecDeque::with_capacity(STARTUP_OUTPUT_LINES);
         let mut sent = false;
@@ -604,6 +640,7 @@ fn spawn_stdout_handler(stdout: impl Read + Send + 'static, log: Logger, tx: Sen
                 recent.clear();
             }
         }
+        exited.store(true, Ordering::SeqCst);
         if !sent {
             let _ = tx.send(with_output(
                 "mongod exited before startup completed".into(),
@@ -614,7 +651,7 @@ fn spawn_stdout_handler(stdout: impl Read + Send + 'static, log: Logger, tx: Sen
 }
 
 fn spawn_stderr_handler(stderr: impl Read + Send + 'static, log: Logger) {
-    thread::spawn(move || {
+    spawn_named("memongo-stderr", move || {
         for line in BufReader::new(stderr).lines() {
             match line {
                 Ok(l) => log.debug(format!("[Mongod stderr] {l}")),
@@ -804,6 +841,26 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("/nonexistent/mongod"), "{err}");
+        }
+
+        #[test]
+        fn is_running_tracks_mongod_exit_and_stop() {
+            let (_d, bin) =
+                fake_mongod("echo 'waiting for connections on port 4141'; sleep 0.3; exit 0");
+            let s = start_with_options(opts(bin)).unwrap();
+            assert!(s.is_running());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while s.is_running() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert!(!s.is_running(), "exit was not detected");
+
+            let (_d, bin) =
+                fake_mongod("echo 'waiting for connections on port 4142'; exec sleep 30");
+            let mut s = start_with_options(opts(bin)).unwrap();
+            assert!(s.is_running());
+            s.stop();
+            assert!(!s.is_running());
         }
 
         #[test]

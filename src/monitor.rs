@@ -1,3 +1,4 @@
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
@@ -30,6 +31,9 @@ pub fn run_monitor(parent: u32, child: u32, cleanup: &[&Path]) -> Result<Child> 
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        // Own process group: a Ctrl-C or a test runner timeout that signals
+        // the test process group must not kill the watcher before cleanup.
+        .process_group(0)
         .spawn()
         .map_err(|e| Error::Startup(format!("error starting watcher process: {e}")))
 }
@@ -82,6 +86,25 @@ mod tests {
         assert!(wait_until(|| watcher.try_wait().unwrap().is_some()));
         assert!(!data.exists() && !keyfile.exists());
         assert!(untouched.exists());
+    }
+
+    #[test]
+    fn runs_in_its_own_process_group() {
+        let pgid = |pid: u32| {
+            let out = Command::new("ps")
+                .args(["-o", "pgid=", "-p", &pid.to_string()])
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let mut watcher = run_monitor(std::process::id(), child.id(), &[]).unwrap();
+        assert_eq!(pgid(watcher.id()), watcher.id().to_string());
+        assert_ne!(pgid(watcher.id()), pgid(std::process::id()));
+        let _ = watcher.kill();
+        let _ = watcher.wait();
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]

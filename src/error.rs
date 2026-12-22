@@ -56,3 +56,54 @@ pub enum Error {
 
 /// `Result` alias using memongo's [`enum@Error`].
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl Error {
+    /// A copy of this error, to report one failure to several callers.
+    /// `std::io::Error` is not `Clone`, so I/O errors keep their kind and
+    /// message but lose their source.
+    pub(crate) fn duplicate(&self) -> Error {
+        let io = |e: &std::io::Error| std::io::Error::new(e.kind(), e.to_string());
+        match self {
+            Error::UnsupportedSystem(m) => Error::UnsupportedSystem(m.clone()),
+            Error::UnsupportedMongoVersion { version, msg } => Error::UnsupportedMongoVersion {
+                version: version.clone(),
+                msg: msg.clone(),
+            },
+            Error::MissingVersion => Error::MissingVersion,
+            Error::InvalidPortEnv(m) => Error::InvalidPortEnv(m.clone()),
+            Error::FreePort(e) => Error::FreePort(io(e)),
+            Error::Download(m) => Error::Download(m.clone()),
+            Error::Startup(m) => Error::Startup(m.clone()),
+            Error::StartupTimeout => Error::StartupTimeout,
+            Error::Replica(m) => Error::Replica(m.clone()),
+            Error::Io(e) => Error::Io(io(e)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_keeps_variant_and_message() {
+        let errors = [
+            Error::Startup("boom".into()),
+            Error::StartupTimeout,
+            Error::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "gone")),
+            Error::UnsupportedMongoVersion {
+                version: "1.0.0".into(),
+                msg: "old".into(),
+            },
+        ];
+        for e in &errors {
+            let d = e.duplicate();
+            assert_eq!(std::mem::discriminant(e), std::mem::discriminant(&d));
+            assert_eq!(e.to_string(), d.to_string());
+        }
+        let Error::Io(d) = errors[2].duplicate() else {
+            unreachable!()
+        };
+        assert_eq!(d.kind(), std::io::ErrorKind::NotFound);
+    }
+}

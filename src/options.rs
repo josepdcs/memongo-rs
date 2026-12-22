@@ -82,7 +82,7 @@ pub struct Options {
 
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn env(name: &str) -> Option<String> {
+pub(crate) fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 

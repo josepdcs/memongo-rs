@@ -8,15 +8,15 @@ use std::time::{Duration, Instant};
 use memongo::{Error, LogLevel, Options};
 
 /// A fake mongod that appends `<pid> <dbpath>` to `<dir>/started` every time
-/// it is launched, then runs `script`.
+/// it is launched, then runs `script`. `$DIR` holds `<dir>`; paths are never
+/// interpolated into the script, so any `TMPDIR` works.
 fn fake_mongod(dir: &Path, script: &str) -> PathBuf {
     let p = dir.join("mongod");
     std::fs::write(
         &p,
         format!(
             "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo 'db version v6.0.4'; exit 0; }}\n\
-             echo \"$$ $2\" >> {started}\n{script}\n",
-            started = dir.join("started").display()
+             DIR=\"$(dirname \"$0\")\"\necho \"$$ $2\" >> \"$DIR/started\"\n{script}\n"
         ),
     )
     .unwrap();
@@ -47,13 +47,27 @@ fn launches(dir: &Path) -> Vec<(u32, PathBuf)> {
         .collect()
 }
 
+/// Whether `pid` is running. A zombie (exited but not yet reaped, e.g. in a
+/// container whose PID 1 does not reap orphans) counts as not running.
 fn alive(pid: u32) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stderr(std::process::Stdio::null())
-        .status()
-        .unwrap()
-        .success()
+    let out = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let stat = String::from_utf8_lossy(&out.stdout);
+    let stat = stat.trim();
+    !stat.is_empty() && !stat.starts_with('Z')
+}
+
+fn wait_until(mut cond: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !cond() {
+        if Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
 }
 
 #[test]
@@ -98,18 +112,70 @@ fn different_configurations_get_different_servers() {
 #[test]
 fn failed_start_is_retried() {
     let dir = tempfile::tempdir().unwrap();
-    let marker = dir.path().join("failed-once");
     let bin = fake_mongod(
         dir.path(),
         &format!(
-            "if [ ! -e {m} ]; then touch {m}; echo 'shutting down with code:1'; exit 1; fi\n{}",
-            ready_on(5103),
-            m = marker.display()
+            "if [ ! -e \"$DIR/failed-once\" ]; then touch \"$DIR/failed-once\"; \
+             echo 'shutting down with code:1'; exit 1; fi\n{}",
+            ready_on(5103)
         ),
     );
     let err = opts(bin.clone()).start_shared().unwrap_err();
     assert!(matches!(err, Error::Startup(_)), "{err}");
     assert_eq!(opts(bin).start_shared().unwrap().port(), 5103);
+}
+
+#[test]
+fn concurrent_callers_share_a_failed_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = fake_mongod(
+        dir.path(),
+        "sleep 0.5; echo 'shutting down with code:1'; exit 1",
+    );
+    let results: Vec<_> = (0..8)
+        .map(|_| {
+            let o = opts(bin.clone());
+            std::thread::spawn(move || o.start_shared().map(|_| ()))
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|h| h.join().unwrap())
+        .collect();
+    for r in &results {
+        assert!(
+            matches!(r, Err(Error::Startup(m)) if m.contains("server shut down")),
+            "{r:?}"
+        );
+    }
+    // One attempt for all of them, not eight in a row...
+    assert_eq!(launches(dir.path()).len(), 1);
+    // ...and a later call tries again.
+    assert!(opts(bin).start_shared().is_err());
+    assert_eq!(launches(dir.path()).len(), 2);
+}
+
+#[test]
+fn a_crashed_server_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    // The first mongod crashes shortly after becoming ready.
+    let bin = fake_mongod(
+        dir.path(),
+        &format!(
+            "if [ ! -e \"$DIR/crashed\" ]; then touch \"$DIR/crashed\"; \
+             echo 'waiting for connections on port 5106'; sleep 0.3; exit 1; fi\n{}",
+            ready_on(5107)
+        ),
+    );
+    let first = opts(bin.clone()).start_shared().unwrap();
+    assert_eq!(first.port(), 5106);
+    assert!(wait_until(|| !first.is_running()));
+
+    let second = opts(bin.clone()).start_shared().unwrap();
+    assert!(!std::ptr::eq(first, second));
+    assert_eq!(second.port(), 5107);
+    assert!(second.is_running());
+    assert!(std::ptr::eq(second, opts(bin).start_shared().unwrap()));
+    assert_eq!(launches(dir.path()).len(), 2);
 }
 
 const CHILD_ENV: &str = "MEMONGO_SHARED_TEST_BIN";
@@ -139,10 +205,7 @@ fn cleaned_up_when_the_process_exits() {
     let Ok([(pid, db_dir)]) = <[_; 1]>::try_from(launches(dir.path())) else {
         panic!("expected exactly one launch: {:?}", launches(dir.path()));
     };
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while (alive(pid) || db_dir.exists()) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    wait_until(|| !alive(pid) && !db_dir.exists());
     assert!(!alive(pid), "mongod {pid} outlived its test process");
     assert!(!db_dir.exists(), "{} was left behind", db_dir.display());
 }
@@ -160,4 +223,43 @@ async fn shared_async_returns_the_same_server() {
     let sync = opts(bin).start_shared().unwrap();
     assert!(std::ptr::eq(a, b) && std::ptr::eq(a, sync));
     assert_eq!(launches(dir.path()).len(), 1);
+}
+
+/// Async callers waiting for a cold start must not each get an OS thread:
+/// only one thread starts mongod.
+#[cfg(all(feature = "tokio", target_os = "linux"))]
+#[tokio::test(flavor = "current_thread")]
+async fn async_waiters_do_not_spawn_threads() {
+    fn startup_threads() -> usize {
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter_map(|t| std::fs::read_to_string(t.ok()?.path().join("comm")).ok())
+            .filter(|name| name.trim() == "memongo-shared")
+            .count()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let bin = fake_mongod(dir.path(), &format!("sleep 1; {}", ready_on(5108)));
+    let mut waiters = tokio::task::JoinSet::new();
+    for _ in 0..50 {
+        waiters.spawn(opts(bin.clone()).start_shared_async());
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(startup_threads(), 1);
+
+    let servers: Vec<_> = waiters.join_all().await;
+    let first = servers[0].as_ref().unwrap();
+    assert!(
+        servers
+            .iter()
+            .all(|s| std::ptr::eq(*s.as_ref().unwrap(), *first))
+    );
+    assert_eq!(launches(dir.path()).len(), 1);
+
+    // A cached server is returned without spawning anything.
+    wait_until(|| startup_threads() == 0);
+    for _ in 0..50 {
+        opts(bin.clone()).start_shared_async().await.unwrap();
+    }
+    assert_eq!(startup_threads(), 0);
 }
