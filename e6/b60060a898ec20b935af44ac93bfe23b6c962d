@@ -1,0 +1,14 @@
+.github/workflows/ci.yml
+  h_6fe0b9ebd4972e 49,69
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "e6b60060a898ec20b935af44ac93bfe23b6c962d",
+  "prompts": {},
+  "humans": {
+    "h_6fe0b9ebd4972e": {
+      "author": "Josep Damià Carbonell Seguí <josepdcs@ext.inditex.com>"
+    }
+  }
+}
