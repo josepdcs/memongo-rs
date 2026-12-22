@@ -1,0 +1,25 @@
+.github/workflows/ci.yml
+  s_f1e595d860562b::t_2e9fe2bb65df3d 29-31
+src/lib.rs
+  s_f1e595d860562b::t_2c7c8f91c00941 28-36
+src/server.rs
+  s_f1e595d860562b::t_58fea620ab7b59 75-77
+tests/public_api.rs
+  s_f1e595d860562b::t_1622b00c51d34d 147-149
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "29cb3d7dabdcd086454811ce6472d7fe4da238ce",
+  "prompts": {},
+  "sessions": {
+    "s_f1e595d860562b": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "bdef4468-09b6-4b20-b55a-2cb125ed2ed2",
+        "model": "claude-opus-5.5"
+      },
+      "human_author": "Josep Damià Carbonell Seguí <josepdcs@ext.inditex.com>"
+    }
+  }
+}
