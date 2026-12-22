@@ -309,9 +309,12 @@ fn launch(opts: &Options, bin_path: &Path, deadline: Instant, logger: &Logger) -
 
     logger.debug("Started mongod; starting watcher");
 
-    // The watcher kills mongod if this process dies, so it isn't reparented
-    // under init.
-    server.watcher = Some(monitor::run_monitor(std::process::id(), child.id())?);
+    // The watcher kills mongod and removes its files if this process dies, so
+    // it isn't reparented under init and no data is left behind.
+    let mut cleanup: Vec<&Path> = server.db_dir.iter().map(PathBuf::as_path).collect();
+    cleanup.extend(server.keyfile.as_deref());
+    let watcher = monitor::run_monitor(std::process::id(), child.id(), &cleanup)?;
+    server.watcher = Some(watcher);
 
     logger.debug("Started watcher; waiting for mongod to report port number");
     let startup = Instant::now();

@@ -17,6 +17,21 @@
 //! # }
 //! ```
 //!
+//! # Sharing a server between tests
+//!
+//! Starting mongod once per test is the safest option but slow for large
+//! suites. [`shared`] starts one server per test process instead; give each
+//! test its own database with [`Server::uri_with_random_db`]:
+//!
+//! ```no_run
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let server = memongo::shared("8.0.4")?; // same server for every test
+//! let client = mongodb::sync::Client::with_uri_str(server.uri_with_random_db())?;
+//! let db = client.default_database().expect("uri has a database");
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! See [`Options`] for all configuration knobs (replica sets, auth, custom
 //! binaries, cache location, logging, ...) and the environment variables
 //! that override them.
@@ -50,6 +65,7 @@ mod monitor;
 mod options;
 mod random;
 mod server;
+mod shared;
 
 pub use error::{Error, Result};
 pub use logger::{LogLevel, Logger};
@@ -58,3 +74,6 @@ pub use random::{DB_NAME_CHARS, DB_NAME_LEN, random_database};
 pub use server::{Server, start, start_with_options};
 #[cfg(feature = "tokio")]
 pub use server::{start_async, start_with_options_async};
+pub use shared::{shared, shared_with_options};
+#[cfg(feature = "tokio")]
+pub use shared::{shared_async, shared_with_options_async};

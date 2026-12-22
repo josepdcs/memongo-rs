@@ -85,6 +85,8 @@ jobs:
         run: find "$MEMONGO_CACHE_PATH" -type f -name mongod | grep .
       - name: Run options example (replica set)
         run: cargo run --example options
+      - name: Run shared example (one server for several tests)
+        run: cargo run --example shared
       - name: Run async example (tokio feature)
         run: cargo run --example async --features tokio
 

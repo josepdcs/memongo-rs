@@ -99,6 +99,26 @@ impl Options {
         crate::start_with_options(self)
     }
 
+    /// Returns a server with these options shared by every caller in this
+    /// process, starting it on first use. Same as
+    /// [`shared_with_options`](crate::shared_with_options).
+    ///
+    /// ```no_run
+    /// let server = memongo::Options::new("8.0.4").replica_set(true).start_shared()?;
+    /// # Ok::<(), memongo::Error>(())
+    /// ```
+    pub fn start_shared(self) -> Result<&'static crate::Server> {
+        crate::shared_with_options(self)
+    }
+
+    /// Async version of [`Options::start_shared`]. Same as
+    /// [`shared_with_options_async`](crate::shared_with_options_async).
+    #[cfg(feature = "tokio")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "tokio")))]
+    pub async fn start_shared_async(self) -> Result<&'static crate::Server> {
+        crate::shared_with_options_async(self).await
+    }
+
     /// Async version of [`Options::start`]. Same as
     /// [`start_with_options_async`](crate::start_with_options_async).
     ///
