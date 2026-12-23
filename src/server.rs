@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::fmt;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -15,7 +16,7 @@ use regex::Regex;
 use crate::error::{Error, Result};
 use crate::logger::Logger;
 use crate::monitor;
-use crate::options::Options;
+use crate::options::{Options, Redacted};
 use crate::random::random_database;
 
 const REPLICA_SET_NAME: &str = "rs0";
@@ -34,7 +35,19 @@ pub struct Server {
     port: u16,
     replica_set: Option<String>,
     version: Option<String>,
-    credentials: Option<(String, String)>,
+    credentials: Option<Credentials>,
+}
+
+/// The root user's name and password; the latter is kept out of `Debug`.
+struct Credentials(String, String);
+
+impl fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Credentials")
+            .field(&self.0)
+            .field(&Redacted)
+            .finish()
+    }
 }
 
 /// What [`Server::shutdown`] has to stop or remove.
@@ -384,7 +397,7 @@ fn launch(opts: &Options, bin_path: &Path, deadline: Instant, logger: &Logger) -
     }
     if let Some((user, password)) = &opts.root_user {
         create_root_user_within(server.port, user, password, deadline, logger)?;
-        server.credentials = Some((user.clone(), password.clone()));
+        server.credentials = Some(Credentials(user.clone(), password.clone()));
         logger.debug("Created root user");
     }
     Ok(server)
@@ -545,6 +558,18 @@ fn command_error_code(e: &mongodb::error::Error) -> Option<i32> {
     }
 }
 
+/// Encodes everything but RFC 3986 unreserved characters, `%` included.
+fn percent_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                char::from(b).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
 impl Server {
     /// The port the server is listening on.
     pub fn port(&self) -> u16 {
@@ -561,7 +586,7 @@ impl Server {
     pub fn credentials(&self) -> Option<(&str, &str)> {
         self.credentials
             .as_ref()
-            .map(|(u, p)| (u.as_str(), p.as_str()))
+            .map(|Credentials(u, p)| (u.as_str(), p.as_str()))
     }
 
     /// Like [`uri`](Self::uri), with the root user's (percent-encoded)
@@ -572,12 +597,12 @@ impl Server {
         let Some((user, password)) = self.credentials() else {
             return self.uri();
         };
-        let mut url =
-            url::Url::parse(&format!("mongodb://localhost:{}/", self.port)).expect("valid URI");
-        let _ = url.set_username(user);
-        let _ = url.set_password(Some(password));
-        url.set_query(Some("authSource=admin"));
-        url.into()
+        format!(
+            "mongodb://{}:{}@localhost:{}/?authSource=admin",
+            percent_encode(user),
+            percent_encode(password),
+            self.port
+        )
     }
 
     /// A `mongodb://` URI with a random database name, e.g.
@@ -997,7 +1022,8 @@ mod tests {
             )))
             .unwrap();
             assert_eq!(s.uri_with_credentials(), s.uri());
-            s.credentials = Some(("ad min".into(), "p@ss/w:rd".into()));
+            s.credentials = Some(Credentials("ad min".into(), "p@ss/w:rd".into()));
+            assert!(!format!("{s:?}").contains("p@ss"));
             assert_eq!(s.credentials(), Some(("ad min", "p@ss/w:rd")));
             let uri = s.uri_with_credentials();
             assert_eq!(
@@ -1007,6 +1033,22 @@ mod tests {
                     s.port()
                 )
             );
+        }
+
+        #[test]
+        fn credentials_uri_round_trips_through_the_driver() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = fake_args_mongod(dir.path(), "db version v7.0.14");
+            let mut s = start_with_options(opts(bin)).unwrap();
+            let (user, password) = ("u%41 +&ñ", "p%40ss%!$'()*,;=?#[]@:/");
+            s.credentials = Some(Credentials(user.into(), password.into()));
+            let parsed = ClientOptions::parse(s.uri_with_credentials())
+                .run()
+                .unwrap()
+                .credential
+                .unwrap();
+            assert_eq!(parsed.username.as_deref(), Some(user));
+            assert_eq!(parsed.password.as_deref(), Some(password));
         }
 
         #[test]

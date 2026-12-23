@@ -322,11 +322,11 @@ fn root_user_can_run_privileged_commands() {
             .mongod_bin(bin.clone())
             .log_level(LogLevel::Silent)
             .replica_set(replica_set)
-            .root_user("root", "p@ss/w:rd")
+            .root_user("root", "p%40ss@/w:rd")
             .extra_args(["--setParameter", "enableTestCommands=1"])
             .start()
             .unwrap();
-        assert_eq!(server.credentials(), Some(("root", "p@ss/w:rd")));
+        assert_eq!(server.credentials(), Some(("root", "p%40ss@/w:rd")));
 
         let anonymous = mongodb::sync::Client::with_uri_str(server.uri()).unwrap();
         assert!(anonymous.list_database_names().run().is_err());

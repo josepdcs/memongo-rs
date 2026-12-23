@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex, PoisonError};
@@ -30,7 +31,7 @@ use crate::mongobin::{self, catalog};
 /// ```compile_fail,E0639
 /// let opts = memongo::Options { port: 27017, ..Default::default() };
 /// ```
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 #[non_exhaustive]
 #[must_use = "Options do nothing until passed to `start` or `start_with_options`"]
 pub struct Options {
@@ -104,6 +105,57 @@ pub struct Options {
     /// [`Server::credentials`](crate::Server::credentials) or connect with
     /// [`Server::uri_with_credentials`](crate::Server::uri_with_credentials).
     pub root_user: Option<(String, String)>,
+}
+
+/// Like the derived one, but without the root password: options are logged.
+impl fmt::Debug for Options {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Destructured so that a new field cannot be forgotten here.
+        let Options {
+            replica_set,
+            port,
+            cache_path,
+            mongo_version,
+            download_url,
+            mongod_bin,
+            logger,
+            log_level,
+            startup_timeout,
+            download_timeout,
+            auth,
+            extra_args,
+            storage_engine,
+            root_user,
+        } = self;
+        f.debug_struct("Options")
+            .field("replica_set", replica_set)
+            .field("port", port)
+            .field("cache_path", cache_path)
+            .field("mongo_version", mongo_version)
+            .field("download_url", download_url)
+            .field("mongod_bin", mongod_bin)
+            .field("logger", logger)
+            .field("log_level", log_level)
+            .field("startup_timeout", startup_timeout)
+            .field("download_timeout", download_timeout)
+            .field("auth", auth)
+            .field("extra_args", extra_args)
+            .field("storage_engine", storage_engine)
+            .field(
+                "root_user",
+                &root_user.as_ref().map(|(user, _)| (user, Redacted)),
+            )
+            .finish()
+    }
+}
+
+/// Stands for a secret in `Debug` output.
+pub(crate) struct Redacted;
+
+impl fmt::Debug for Redacted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
 }
 
 /// Whether [`Options::resolve`] resolves partial versions, which may need
@@ -453,6 +505,13 @@ mod tests {
         assert_eq!(o.startup_timeout, Duration::from_secs(5));
         assert_eq!(o.download_timeout, Duration::from_secs(50));
         assert!(o.auth);
+    }
+
+    #[test]
+    fn debug_redacts_the_root_password() {
+        let out = format!("{:?}", Options::new("8.0.4").root_user("admin", "s3cr3t"));
+        assert!(out.contains("admin") && out.contains("<redacted>"), "{out}");
+        assert!(!out.contains("s3cr3t"), "{out}");
     }
 
     #[test]
