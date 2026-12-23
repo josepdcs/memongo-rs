@@ -220,7 +220,8 @@ impl Slot {
         // Stop its watcher and remove its files (if `is_running` has not done
         // so already); the `&'static` reference itself stays valid.
         if let Some(old) = crashed {
-            old.shutdown();
+            // It exited already: nothing to wait for.
+            old.shutdown(std::time::Duration::ZERO);
         }
         let outcome = start(opts).map(|server| &*Box::leak(Box::new(server)));
         self.finish(attempt, &outcome);
@@ -282,7 +283,8 @@ fn slot_for(opts: &Options) -> &'static Slot {
 /// ```
 ///
 /// The server is never dropped: when the process exits, a watcher process
-/// stops mongod and removes its data directory (within about a second).
+/// stops mongod (`SIGTERM`, then `SIGKILL` after
+/// [`Options::shutdown_timeout`]) and removes its data directory.
 ///
 /// With `cargo test`, the tests of each test binary share one server; with
 /// `cargo nextest`, each test runs in its own process and gets its own.

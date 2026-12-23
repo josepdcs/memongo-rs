@@ -82,6 +82,13 @@ pub struct Options {
     /// 10 minutes ([`mongobin::DEFAULT_DOWNLOAD_TIMEOUT`]).
     pub download_timeout: Duration,
 
+    /// How long [`Server::stop`](crate::Server::stop) waits for mongod to
+    /// exit after `SIGTERM` before sending `SIGKILL`. Zero means the default
+    /// of 5 seconds. Dropping the server waits 500 ms at most, or less if this
+    /// is shorter. The watcher process, which stops mongod if this process
+    /// exits without doing so (e.g. a shared server), waits this long too.
+    pub shutdown_timeout: Duration,
+
     /// Pass `--auth` to mongod.
     pub auth: bool,
 
@@ -122,6 +129,7 @@ impl fmt::Debug for Options {
             log_level,
             startup_timeout,
             download_timeout,
+            shutdown_timeout,
             auth,
             extra_args,
             storage_engine,
@@ -138,6 +146,7 @@ impl fmt::Debug for Options {
             .field("log_level", log_level)
             .field("startup_timeout", startup_timeout)
             .field("download_timeout", download_timeout)
+            .field("shutdown_timeout", shutdown_timeout)
             .field("auth", auth)
             .field("extra_args", extra_args)
             .field("storage_engine", storage_engine)
@@ -167,6 +176,7 @@ pub(crate) enum Versions {
 }
 
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
@@ -280,6 +290,12 @@ impl Options {
         self
     }
 
+    /// Sets [`shutdown_timeout`](Self::shutdown_timeout).
+    pub fn shutdown_timeout(mut self, timeout: Duration) -> Self {
+        self.shutdown_timeout = timeout;
+        self
+    }
+
     /// Sets [`auth`](Self::auth).
     pub fn auth(mut self, enabled: bool) -> Self {
         self.auth = enabled;
@@ -317,6 +333,9 @@ impl Options {
         }
         if self.download_timeout.is_zero() {
             self.download_timeout = mongobin::DEFAULT_DOWNLOAD_TIMEOUT;
+        }
+        if self.shutdown_timeout.is_zero() {
+            self.shutdown_timeout = DEFAULT_SHUTDOWN_TIMEOUT;
         }
         self.resolve(&env, Versions::Resolve)?;
         let auto_port = self.port == 0;
