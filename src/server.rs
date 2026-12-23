@@ -34,6 +34,7 @@ pub struct Server {
     port: u16,
     replica_set: Option<String>,
     version: Option<String>,
+    credentials: Option<(String, String)>,
 }
 
 /// What [`Server::shutdown`] has to stop or remove.
@@ -296,7 +297,10 @@ fn launch(opts: &Options, bin_path: &Path, deadline: Instant, logger: &Logger) -
     }
 
     let mut keyfile = None;
-    if opts.auth {
+    if let Some(e) = &opts.storage_engine {
+        engine = e;
+    }
+    if opts.auth || opts.root_user.is_some() {
         args.push("--auth".into());
         // A keyfile is required when auth and a replica set are combined
         if opts.replica_set {
@@ -312,6 +316,7 @@ fn launch(opts: &Options, bin_path: &Path, deadline: Instant, logger: &Logger) -
         }
     }
     args.extend(["--storageEngine".into(), engine.into()]);
+    args.extend(opts.extra_args.iter().cloned());
 
     logger.debug(format!("Starting mongod with args {args:?}"));
     let child = spawn(
@@ -332,6 +337,7 @@ fn launch(opts: &Options, bin_path: &Path, deadline: Instant, logger: &Logger) -
         logger: logger.clone(),
         port: opts.port,
         replica_set: None,
+        credentials: None,
         version: crate::mongobin::catalog::is_exact(&opts.mongo_version)
             .then(|| opts.mongo_version.clone()),
     };
@@ -376,6 +382,11 @@ fn launch(opts: &Options, bin_path: &Path, deadline: Instant, logger: &Logger) -
         server.replica_set = Some(REPLICA_SET_NAME.into());
         logger.debug("Started mongo replica");
     }
+    if let Some((user, password)) = &opts.root_user {
+        create_root_user_within(server.port, user, password, deadline, logger)?;
+        server.credentials = Some((user.clone(), password.clone()));
+        logger.debug("Created root user");
+    }
     Ok(server)
 }
 
@@ -387,6 +398,55 @@ fn write_keyfile(path: &Path) -> std::io::Result<()> {
         // mongod rejects keyfiles readable by group/others
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
+    Ok(())
+}
+
+/// Creates the root user through the localhost exception, on a helper thread
+/// so that `deadline` is enforced (see [`init_replica_set_within`]).
+fn create_root_user_within(
+    port: u16,
+    user: &str,
+    password: &str,
+    deadline: Instant,
+    logger: &Logger,
+) -> Result<()> {
+    let (tx, rx) = mpsc::channel();
+    let (user, password) = (user.to_owned(), password.to_owned());
+    spawn_named("memongo-root-user", move || {
+        let _ = tx.send(create_root_user(port, &user, &password, deadline));
+    });
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(remaining) {
+        Ok(r) => r,
+        Err(_) => {
+            logger.warn("timed out creating the root user");
+            Err(Error::StartupTimeout)
+        }
+    }
+}
+
+fn create_root_user(port: u16, user: &str, password: &str, deadline: Instant) -> Result<()> {
+    let fail = |what: &str, e: mongodb::error::Error| Error::CreateUser(format!("{what}: {e}"));
+    let remaining = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(1));
+    let mut client_opts =
+        ClientOptions::parse(format!("mongodb://localhost:{port}/?directConnection=true"))
+            .run()
+            .map_err(|e| fail("parsing the connection string", e))?;
+    client_opts.server_selection_timeout = Some(remaining);
+    client_opts.connect_timeout = Some(remaining);
+    let client = mongodb::sync::Client::with_options(client_opts)
+        .map_err(|e| fail("connecting to localhost database", e))?;
+    client
+        .database("admin")
+        .run_command(doc! {
+            "createUser": user,
+            "pwd": password,
+            "roles": [{ "role": "root", "db": "admin" }],
+        })
+        .run()
+        .map_err(|e| fail("running createUser", e))?;
     Ok(())
 }
 
@@ -494,6 +554,30 @@ impl Server {
     /// A `mongodb://` URI to connect to, e.g. `mongodb://localhost:27017`.
     pub fn uri(&self) -> String {
         format!("mongodb://localhost:{}", self.port)
+    }
+
+    /// The `(username, password)` of the root user created with
+    /// [`Options::root_user`], if any.
+    pub fn credentials(&self) -> Option<(&str, &str)> {
+        self.credentials
+            .as_ref()
+            .map(|(u, p)| (u.as_str(), p.as_str()))
+    }
+
+    /// Like [`uri`](Self::uri), with the root user's (percent-encoded)
+    /// credentials and `authSource=admin`, e.g.
+    /// `mongodb://user:pass@localhost:27017/?authSource=admin`. Without a
+    /// root user it is the same as [`uri`](Self::uri).
+    pub fn uri_with_credentials(&self) -> String {
+        let Some((user, password)) = self.credentials() else {
+            return self.uri();
+        };
+        let mut url =
+            url::Url::parse(&format!("mongodb://localhost:{}/", self.port)).expect("valid URI");
+        let _ = url.set_username(user);
+        let _ = url.set_password(Some(password));
+        url.set_query(Some("authSource=admin"));
+        url.into()
     }
 
     /// A `mongodb://` URI with a random database name, e.g.
@@ -884,6 +968,45 @@ mod tests {
                 assert_eq!(s.version(), version);
                 drop(s);
             }
+        }
+
+        #[test]
+        fn extra_args_and_storage_engine_reach_mongod() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = fake_args_mongod(dir.path(), "db version v7.0.14");
+            let o = opts(bin).storage_engine("inMemory").extra_args([
+                "--notablescan",
+                "--setParameter",
+                "enableTestCommands=1",
+            ]);
+            let _s = start_with_options(o).unwrap();
+            let args = fs::read_to_string(dir.path().join("args")).unwrap();
+            assert!(args.contains("--storageEngine inMemory"), "{args}");
+            assert!(
+                args.trim_end()
+                    .ends_with("--notablescan --setParameter enableTestCommands=1"),
+                "{args}"
+            );
+        }
+
+        #[test]
+        fn credentials_uri_is_encoded() {
+            let mut s = start_with_options(opts(fake_args_mongod(
+                tempfile::tempdir().unwrap().keep().as_path(),
+                "db version v7.0.14",
+            )))
+            .unwrap();
+            assert_eq!(s.uri_with_credentials(), s.uri());
+            s.credentials = Some(("ad min".into(), "p@ss/w:rd".into()));
+            assert_eq!(s.credentials(), Some(("ad min", "p@ss/w:rd")));
+            let uri = s.uri_with_credentials();
+            assert_eq!(
+                uri,
+                format!(
+                    "mongodb://ad%20min:p%40ss%2Fw%3Ard@localhost:{}/?authSource=admin",
+                    s.port()
+                )
+            );
         }
 
         #[test]

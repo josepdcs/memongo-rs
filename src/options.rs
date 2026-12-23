@@ -83,6 +83,27 @@ pub struct Options {
 
     /// Pass `--auth` to mongod.
     pub auth: bool,
+
+    /// Extra command-line arguments appended to mongod's, e.g.
+    /// `["--setParameter", "enableTestCommands=1", "--notablescan"]`.
+    ///
+    /// memongo manages `--dbpath`, `--port`, `--storageEngine`, `--bind_ip`
+    /// and, depending on the other options, `--replSet`, `--auth` and
+    /// `--keyFile`. Repeating one of them here is passed through as is and
+    /// usually makes mongod refuse to start; use [`storage_engine`]
+    /// (Self::storage_engine), [`port`](Self::port), [`auth`](Self::auth) and
+    /// [`replica_set`](Self::replica_set) instead.
+    pub extra_args: Vec<String>,
+
+    /// Storage engine to force (`"wiredTiger"`, `"ephemeralForTest"`, ...).
+    /// By default it is chosen from the MongoDB version and `replica_set`.
+    pub storage_engine: Option<String>,
+
+    /// Credentials `(username, password)` of a root user created right after
+    /// startup. Implies [`auth`](Self::auth). Read them back with
+    /// [`Server::credentials`](crate::Server::credentials) or connect with
+    /// [`Server::uri_with_credentials`](crate::Server::uri_with_credentials).
+    pub root_user: Option<(String, String)>,
 }
 
 /// Whether [`Options::resolve`] resolves partial versions, which may need
@@ -210,6 +231,29 @@ impl Options {
     /// Sets [`auth`](Self::auth).
     pub fn auth(mut self, enabled: bool) -> Self {
         self.auth = enabled;
+        self
+    }
+
+    /// Sets [`extra_args`](Self::extra_args), replacing any previous ones.
+    pub fn extra_args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.extra_args = args.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets [`storage_engine`](Self::storage_engine).
+    pub fn storage_engine(mut self, engine: impl Into<String>) -> Self {
+        self.storage_engine = Some(engine.into());
+        self
+    }
+
+    /// Sets [`root_user`](Self::root_user) and enables [`auth`](Self::auth).
+    pub fn root_user(mut self, username: impl Into<String>, password: impl Into<String>) -> Self {
+        self.root_user = Some((username.into(), password.into()));
+        self.auth = true;
         self
     }
 
@@ -391,7 +435,13 @@ mod tests {
             .log_level(LogLevel::Warn)
             .startup_timeout(Duration::from_secs(5))
             .download_timeout(Duration::from_secs(50))
-            .auth(true);
+            .auth(true)
+            .extra_args(["--notablescan"])
+            .storage_engine("wiredTiger")
+            .root_user("admin", "pw");
+        assert_eq!(o.extra_args, ["--notablescan"]);
+        assert_eq!(o.storage_engine.as_deref(), Some("wiredTiger"));
+        assert_eq!(o.root_user, Some(("admin".into(), "pw".into())));
         assert_eq!(o.mongo_version, "8.0.4");
         assert!(o.replica_set);
         assert_eq!(o.port, 4321);

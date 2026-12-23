@@ -49,6 +49,11 @@ pub enum Error {
     #[error("replica set error: {0}")]
     Replica(String),
 
+    /// The root user requested with
+    /// [`Options::root_user`](crate::Options::root_user) could not be created.
+    #[error("error creating the root user: {0}")]
+    CreateUser(String),
+
     /// Any other I/O error.
     #[error(transparent)]
     Io(#[from] std::io::Error),
@@ -80,6 +85,7 @@ impl Error {
             Error::Startup(m) => Error::Startup(m.clone()),
             Error::StartupTimeout => Error::StartupTimeout,
             Error::Replica(m) => Error::Replica(m.clone()),
+            Error::CreateUser(m) => Error::CreateUser(m.clone()),
             Error::Io(e) => Error::Io(io(e)),
         }
     }
