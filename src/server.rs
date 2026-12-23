@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use mongodb::bson::doc;
 use mongodb::options::ClientOptions;
 use regex::Regex;
+use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process, waitid};
 
 use crate::error::{Error, Result};
 use crate::logger::Logger;
@@ -22,6 +23,8 @@ use crate::random::random_database;
 const REPLICA_SET_NAME: &str = "rs0";
 const PORT_ATTEMPTS: usize = 3;
 const STARTUP_OUTPUT_LINES: usize = 20;
+/// Longest grace period between SIGTERM and SIGKILL when a server is dropped.
+const DROP_GRACE: Duration = Duration::from_millis(500);
 
 /// A running MongoDB server. The server is stopped and its data removed when
 /// the value is dropped, or earlier by calling [`Server::stop`].
@@ -36,6 +39,7 @@ pub struct Server {
     replica_set: Option<String>,
     version: Option<String>,
     credentials: Option<Credentials>,
+    shutdown_timeout: Duration,
 }
 
 /// The root user's name and password; the latter is kept out of `Debug`.
@@ -351,6 +355,7 @@ fn launch(opts: &Options, bin_path: &Path, deadline: Instant, logger: &Logger) -
         port: opts.port,
         replica_set: None,
         credentials: None,
+        shutdown_timeout: opts.shutdown_timeout,
         version: crate::mongobin::catalog::is_exact(&opts.mongo_version)
             .then(|| opts.mongo_version.clone()),
     };
@@ -367,7 +372,7 @@ fn launch(opts: &Options, bin_path: &Path, deadline: Instant, logger: &Logger) -
     // dies, so mongod isn't reparented under init and no data is left behind.
     let mut cleanup: Vec<&Path> = procs.db_dir.iter().map(PathBuf::as_path).collect();
     cleanup.extend(procs.keyfile.as_deref());
-    let (watcher, pipe) = monitor::run_monitor(child.id(), &cleanup)?;
+    let (watcher, pipe) = monitor::run_monitor(child.id(), opts.shutdown_timeout, &cleanup)?;
     procs.watcher = Some(watcher);
     procs.watcher_pipe = Some(pipe);
 
@@ -640,7 +645,7 @@ impl Server {
         // process exits, and release everything else.
         let dead = std::mem::take(&mut *procs);
         drop(procs);
-        release(dead, None);
+        release(dead, Duration::ZERO, None);
         false
     }
 
@@ -649,9 +654,13 @@ impl Server {
         self.procs().child.as_ref().map(Child::id)
     }
 
-    /// Kills the mongo server and removes its data. Safe to call repeatedly.
+    /// Stops the mongo server and removes its data. Safe to call repeatedly.
+    ///
+    /// mongod gets `SIGTERM` and is killed with `SIGKILL` if it is still
+    /// running after [`Options::shutdown_timeout`]. Dropping the server does
+    /// the same, but waits 500 ms at most.
     pub fn stop(&mut self) {
-        self.shutdown();
+        self.shutdown(self.shutdown_timeout);
     }
 
     fn procs(&self) -> MutexGuard<'_, Processes> {
@@ -660,7 +669,7 @@ impl Server {
 
     /// [`stop`](Self::stop) through a shared reference, for shared servers
     /// that are never dropped.
-    pub(crate) fn shutdown(&self) {
+    pub(crate) fn shutdown(&self, grace: Duration) {
         // Take everything and release the lock before running the logger
         // (user code) and blocking on the processes.
         let procs = std::mem::take(&mut *self.procs());
@@ -668,14 +677,40 @@ impl Server {
             self.logger
                 .debug(format!("Stopping mongod (pid {})", c.id()));
         }
-        release(procs, Some(&self.logger));
+        release(procs, grace, Some(&self.logger));
     }
 }
 
-/// Stops the watcher and mongod and removes the files. The watcher goes
-/// first: once mongod is reaped its PID may be reused, and the watcher must
-/// not be left able to signal it. Problems are logged to `logger`, if any.
-fn release(procs: Processes, logger: Option<&Logger>) {
+/// Sends SIGTERM to `child` and waits up to `grace` for it to exit, without
+/// reaping it: its PID stays reserved, so the watcher can remain armed in case
+/// this process dies meanwhile. Returns `false` if it is still running.
+fn terminate(child: &Child, grace: Duration) -> bool {
+    let pid = Pid::from_child(child);
+    let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    // An error means there is no such child left to wait for.
+    let exited = || !matches!(waitid(WaitId::Pid(pid), options), Ok(None));
+    if exited() {
+        return true;
+    }
+    if kill_process(pid, Signal::TERM).is_err() {
+        return false;
+    }
+    let start = Instant::now();
+    while start.elapsed() < grace {
+        if exited() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    exited()
+}
+
+/// Stops mongod and the watcher and removes the files. mongod is given `grace`
+/// to exit after SIGTERM before being killed (no SIGTERM if zero). The watcher
+/// is stopped before mongod is reaped: after that its PID may be reused, and
+/// the watcher must not be left able to signal it. Problems are logged to
+/// `logger`, if any.
+fn release(procs: Processes, grace: Duration, logger: Option<&Logger>) {
     let Processes {
         child,
         watcher,
@@ -688,14 +723,31 @@ fn release(procs: Processes, logger: Option<&Logger>) {
             l.warn(msg);
         }
     };
-    for (name, proc) in [("watcher", watcher), ("mongod", child)] {
-        if let Some(mut p) = proc {
-            if let Err(e) = p.kill() {
-                warn(format!("error stopping {name} process: {e}"));
-            }
-            // Always reap, even if kill failed because it already exited.
-            let _ = p.wait();
+    let kill = |name: &str, p: &mut Child| {
+        if let Err(e) = p.kill() {
+            warn(format!("error stopping {name} process: {e}"));
         }
+    };
+    let mut child = child;
+    if let Some(c) = &mut child {
+        if !grace.is_zero()
+            && !terminate(c, grace)
+            && let Some(l) = logger
+        {
+            l.debug(format!(
+                "mongod still running {grace:?} after SIGTERM; killing it"
+            ));
+        }
+        // No-op if it already exited. Does not reap.
+        kill("mongod", c);
+    }
+    // Always reap, even if kill failed because it already exited.
+    if let Some(mut w) = watcher {
+        kill("watcher", &mut w);
+        let _ = w.wait();
+    }
+    if let Some(mut c) = child {
+        let _ = c.wait();
     }
     // Closing the pipe would trigger the watcher, which is gone by now.
     drop(watcher_pipe);
@@ -711,7 +763,7 @@ fn release(procs: Processes, logger: Option<&Logger>) {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.shutdown();
+        self.shutdown(self.shutdown_timeout.min(DROP_GRACE));
     }
 }
 
@@ -1178,6 +1230,60 @@ mod tests {
                     "{body}: {:?}",
                     start.elapsed()
                 );
+            }
+        }
+
+        /// A fake mongod running `trap` before reporting it is ready.
+        fn trapping_mongod(trap: &str) -> (tempfile::TempDir, PathBuf) {
+            fake_mongod(&format!(
+                "{trap}\necho 'waiting for connections on port 4141'\nwhile :; do sleep 0.05; done"
+            ))
+        }
+
+        #[test]
+        fn stop_and_drop_let_mongod_handle_sigterm() {
+            for stop in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let marker = dir.path().join("terminated");
+                let (_d, bin) =
+                    trapping_mongod(&format!("trap 'echo > {}; exit 0' TERM", marker.display()));
+                let mut s = start_with_options(opts(bin)).unwrap();
+                let start = Instant::now();
+                if stop {
+                    s.stop();
+                    // Well within the grace period: it was not waited out.
+                    assert!(start.elapsed() < Duration::from_secs(3));
+                }
+                drop(s);
+                assert!(marker.exists(), "stop: {stop}");
+            }
+        }
+
+        #[test]
+        fn kills_mongod_ignoring_sigterm_after_grace_period() {
+            let short = Duration::from_millis(200);
+            let long = Duration::from_secs(30);
+            // (shutdown_timeout, stop() instead of drop, expected wait)
+            for (timeout, stop, grace) in [
+                (short, true, short),
+                (short, false, short),
+                (long, false, DROP_GRACE),
+            ] {
+                let (_d, bin) = trapping_mongod("trap '' TERM");
+                let mut s = start_with_options(opts(bin).shutdown_timeout(timeout)).unwrap();
+                let pid = Pid::from_raw(s.pid().unwrap() as i32).unwrap();
+                let start = Instant::now();
+                if stop {
+                    s.stop();
+                }
+                drop(s);
+                let elapsed = start.elapsed();
+                assert!(
+                    elapsed >= grace && elapsed < grace + Duration::from_secs(2),
+                    "{timeout:?}, stop: {stop}: {elapsed:?}"
+                );
+                // Killed and reaped.
+                assert!(rustix::process::test_kill_process(pid).is_err());
             }
         }
 
