@@ -6,20 +6,34 @@ use std::time::Duration;
 use crate::error::{Error, Result};
 
 /// Waits for EOF on stdin, sends SIGTERM to mongod (`$1`), sends SIGKILL if
-/// it is still there after `$2` tenths of a second and removes the remaining
-/// arguments (data directory, keyfile). Paths are passed as arguments, never
+/// it is still running after `$2` tenths of a second and removes the remaining
+/// arguments (data directory, keyfile). A zombie counts as exited: without a
+/// reaping PID 1 it stays around. Paths are passed as arguments, never
 /// interpolated. Only shell built-ins wait for EOF, so no helper process can
 /// be orphaned when the watcher is killed.
 const MONITOR_SCRIPT: &str = r#"
 while read -r _; do :; done
 pid=$1
+running() {
+  kill -0 "$pid" 2>/dev/null || return 1
+  if [ -r "/proc/$pid/stat" ]; then
+    read -r state 2>/dev/null <"/proc/$pid/stat" || return 1
+    state=${state##*") "}
+  else
+    state=$(ps -o stat= -p "$pid" 2>/dev/null)
+  fi
+  case $state in Z*) return 1 ;; esac
+}
 wait_exit() {
   i=0
-  while kill -0 "$pid" 2>/dev/null && [ "$i" -lt "$1" ]; do sleep 0.1; i=$((i + 1)); done
+  while running; do
+    [ "$i" -lt "$1" ] || return 1
+    sleep 0.1
+    i=$((i + 1))
+  done
 }
 kill -TERM "$pid" 2>/dev/null
-wait_exit "$2"
-kill -9 "$pid" 2>/dev/null && wait_exit 50
+wait_exit "$2" || { kill -9 "$pid" 2>/dev/null; wait_exit 50; }
 shift 2
 [ "$#" -gt 0 ] && rm -rf -- "$@"
 "#;
@@ -124,6 +138,22 @@ mod tests {
         assert!(wait_until(|| watcher.try_wait().unwrap().is_some()));
         assert!(!data.exists() && !keyfile.exists());
         assert!(untouched.exists());
+    }
+
+    #[test]
+    fn does_not_wait_for_a_zombie_to_be_reaped() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let grace = Duration::from_secs(60);
+        let (mut watcher, pipe) = run_monitor(child.id(), grace, &[&data]).unwrap();
+
+        // `child` is only reaped after the watcher is done.
+        drop(pipe);
+        assert!(wait_until(|| watcher.try_wait().unwrap().is_some()));
+        assert!(!data.exists());
+        let _ = child.wait();
     }
 
     #[test]
