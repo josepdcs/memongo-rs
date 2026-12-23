@@ -90,9 +90,9 @@ pub struct Options {
     /// memongo manages `--dbpath`, `--port`, `--storageEngine`, `--bind_ip`
     /// and, depending on the other options, `--replSet`, `--auth` and
     /// `--keyFile`. Repeating one of them here is passed through as is and
-    /// usually makes mongod refuse to start; use [`storage_engine`]
-    /// (Self::storage_engine), [`port`](Self::port), [`auth`](Self::auth) and
-    /// [`replica_set`](Self::replica_set) instead.
+    /// usually makes mongod refuse to start; use
+    /// [`storage_engine`](Self::storage_engine), [`port`](Self::port),
+    /// [`auth`](Self::auth) and [`replica_set`](Self::replica_set) instead.
     pub extra_args: Vec<String>,
 
     /// Storage engine to force (`"wiredTiger"`, `"ephemeralForTest"`, ...).
