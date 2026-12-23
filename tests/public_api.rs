@@ -1,8 +1,9 @@
+#[cfg(feature = "tokio")]
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use memongo::mongobin::{SystemInfo, make_download_spec_for};
-use memongo::{DB_NAME_CHARS, DB_NAME_LEN, Error, LogLevel, Logger, Options, random_database};
+use memongo::{DB_NAME_CHARS, DB_NAME_LEN, Error, Options, random_database};
 
 #[test]
 fn random_database_is_valid_and_unique() {
@@ -10,27 +11,6 @@ fn random_database_is_valid_and_unique() {
     assert_eq!(a.len(), DB_NAME_LEN);
     assert!(a.chars().all(|c| DB_NAME_CHARS.contains(c)));
     assert_ne!(a, random_database());
-}
-
-#[test]
-fn logger_with_sink_respects_level() {
-    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
-    let sink = lines.clone();
-    let logger = Logger::with_sink(LogLevel::Info, move |l| sink.lock().unwrap().push(l.into()));
-    logger.debug("hidden");
-    logger.info("shown");
-    logger.warn("also shown");
-    let got = lines.lock().unwrap();
-    assert_eq!(got.len(), 2);
-    assert!(got[0].contains("shown"));
-}
-
-#[test]
-fn log_levels_are_ordered() {
-    assert!(LogLevel::Debug < LogLevel::Info);
-    assert!(LogLevel::Info < LogLevel::Warn);
-    assert!(LogLevel::Warn < LogLevel::Silent);
-    assert_eq!(LogLevel::default(), LogLevel::Info);
 }
 
 #[test]
@@ -76,7 +56,6 @@ async fn can_be_called_from_an_async_test() {
     let err = Options::default()
         .download_url("http://127.0.0.1:9/mongodb-linux-x86_64-0.0.0.tgz")
         .cache_path(cache.path())
-        .log_level(LogLevel::Silent)
         .start();
     if std::env::var_os("MEMONGO_MONGOD_BIN").is_none() {
         assert!(matches!(err, Err(Error::Download(_))), "{err:?}");
@@ -105,7 +84,6 @@ mod with_fake_mongod {
     fn opts(bin: std::path::PathBuf) -> Options {
         Options::default()
             .mongod_bin(bin)
-            .log_level(LogLevel::Silent)
             .startup_timeout(Duration::from_secs(3))
     }
 
@@ -196,15 +174,34 @@ mod with_fake_mongod {
                  echo 'waiting for connections on port 4747'; exec sleep 30",
                 gate.display()
             ));
+            /// Records the thread that stops mongod.
+            struct Recorder(Arc<Mutex<Vec<String>>>);
+            impl std::io::Write for Recorder {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    if String::from_utf8_lossy(buf).contains("Stopping mongod") {
+                        let name = std::thread::current().name().unwrap_or("?").to_string();
+                        self.0.lock().unwrap().push(name);
+                    }
+                    Ok(buf.len())
+                }
+
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
             let stop_threads = Arc::new(Mutex::new(Vec::<String>::new()));
             let sink = stop_threads.clone();
-            let mut o = opts(bin);
-            o.logger = Some(Logger::with_sink(LogLevel::Debug, move |l| {
-                if l.contains("Stopping mongod") {
-                    let name = std::thread::current().name().unwrap_or("?").to_string();
-                    sink.lock().unwrap().push(name);
-                }
-            }));
+            let _guard = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::DEBUG)
+                    .with_writer(move || Recorder(sink.clone()))
+                    .finish(),
+            );
+            // With a single subscriber alive, `tracing` may cache an event as
+            // disabled when a thread without one (other tests here) hits it
+            // first. A second one prevents that.
+            let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+            let o = opts(bin);
 
             let woken = Arc::new(Woken::default());
             let waker = Waker::from(woken.clone());
@@ -279,20 +276,6 @@ mod with_fake_mongod {
     }
 
     #[test]
-    fn custom_logger_receives_messages() {
-        let (_d, bin) = fake_mongod("echo 'waiting for connections on port 4344'; exec sleep 30");
-        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
-        let sink = lines.clone();
-        let mut o = opts(bin);
-        o.log_level = LogLevel::Debug;
-        o.logger = Some(Logger::with_sink(LogLevel::Debug, move |l| {
-            sink.lock().unwrap().push(l.into())
-        }));
-        let _server = memongo::start_with_options(o).unwrap();
-        assert!(!lines.lock().unwrap().is_empty());
-    }
-
-    #[test]
     fn startup_failure_is_reported() {
         let (_d, bin) = fake_mongod("echo 'addr already in use'; exec sleep 30");
         let err = memongo::start_with_options(opts(bin)).unwrap_err();
@@ -320,7 +303,6 @@ fn root_user_can_run_privileged_commands() {
     for replica_set in [false, true] {
         let server = Options::default()
             .mongod_bin(bin.clone())
-            .log_level(LogLevel::Silent)
             .replica_set(replica_set)
             .root_user("root", "p%40ss@/w:rd")
             .extra_args(["--setParameter", "enableTestCommands=1"])

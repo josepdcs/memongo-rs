@@ -6,6 +6,57 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-23
+
+### Added
+
+- **Extra mongod arguments**: `Options::extra_args` and
+  `Options::storage_engine`
+  ([#7](https://github.com/josepdcs/memongo-rs/issues/7)).
+- **Root user**: `Options::root_user` creates a root user after startup;
+  `Server::credentials`, `Server::uri_with_credentials` and
+  `Error::CreateUser`
+  ([#7](https://github.com/josepdcs/memongo-rs/issues/7)).
+- `Options::shutdown_timeout`
+  ([#9](https://github.com/josepdcs/memongo-rs/issues/9)).
+
+### Changed
+
+- **Graceful shutdown**: `Server::stop`, drop and the watcher process send
+  `SIGTERM` and only use `SIGKILL` if mongod is still running after
+  `shutdown_timeout` (default 5 s), capped at 500 ms on drop
+  ([#9](https://github.com/josepdcs/memongo-rs/issues/9)).
+
+### Changed (breaking)
+
+- **Logging uses [`tracing`](https://docs.rs/tracing)**, with targets
+  `memongo` and `memongo::mongod`. Without a subscriber (or a `log` logger)
+  memongo now prints nothing, not even the download messages
+  ([#11](https://github.com/josepdcs/memongo-rs/issues/11)).
+- Removed `Logger`, `LogLevel`, `Options::logger` and `Options::log_level`.
+- `mongobin::get_or_download_mongod` no longer takes a logger.
+
+### Migrating from 0.3
+
+Remove `.logger(...)` and `.log_level(...)`, and install a `tracing`
+subscriber:
+
+```rust
+// 0.3
+let server = Options::new("8.0.4").log_level(LogLevel::Debug).start()?;
+
+// 0.4, with tracing-subscriber's `env-filter` feature
+tracing_subscriber::fmt()
+    .with_env_filter("memongo=debug")
+    .init();
+let server = Options::new("8.0.4").start()?;
+```
+
+- `LogLevel::Debug`, `Info` and `Warn` become the filters `memongo=debug`,
+  `memongo=info` and `memongo=warn`; `Silent` is the default (no subscriber)
+  or `memongo=off`.
+- Instead of `Logger::with_sink`, use your subscriber's writer or layers.
+
 ## [0.3.0] - 2026-12-22
 
 ### Added
@@ -98,7 +149,8 @@ Initial release: a Rust port of
 - Configurable `download_timeout` (default 10 minutes) plus a 60 s inactivity
   limit; `startup_timeout` also bounds replica set initiation.
 
-[Unreleased]: https://github.com/josepdcs/memongo-rs/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/josepdcs/memongo-rs/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/josepdcs/memongo-rs/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/josepdcs/memongo-rs/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/josepdcs/memongo-rs/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/josepdcs/memongo-rs/releases/tag/v0.1.0

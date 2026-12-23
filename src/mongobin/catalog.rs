@@ -24,7 +24,8 @@ use serde::Deserialize;
 
 use super::get_or_download::{DeadlineReader, directory_name_for_url, http_client};
 use crate::error::{Error, Result};
-use crate::logger::Logger;
+use crate::trace::TARGET;
+use tracing::{debug, info, warn};
 
 pub(crate) const CURRENT_CATALOG_URL: &str = "https://downloads.mongodb.org/current.json";
 pub(crate) const FULL_CATALOG_URL: &str = "https://downloads.mongodb.org/full.json";
@@ -195,13 +196,10 @@ pub(crate) fn resolve_version(
     version: &str,
     cache_dir: &Path,
     timeout: Duration,
-    logger: &Logger,
 ) -> Result<String> {
     let url_for = |v: &str| super::make_download_spec(v).ok().map(|s| s.download_url());
     let sources = [CURRENT_CATALOG_URL, FULL_CATALOG_URL];
-    resolve_with(
-        version, cache_dir, timeout, logger, &sources, &url_for, &probe,
-    )
+    resolve_with(version, cache_dir, timeout, &sources, &url_for, &probe)
 }
 
 /// Resolutions per `(version, cache dir)`. Each entry is locked while it is
@@ -216,7 +214,6 @@ fn resolve_with(
     version: &str,
     cache_dir: &Path,
     timeout: Duration,
-    logger: &Logger,
     sources: &[&str],
     url_for: &dyn Fn(&str) -> Option<String>,
     exists: &dyn Fn(&str, Duration) -> bool,
@@ -245,7 +242,7 @@ fn resolve_with(
         return Ok(v.clone());
     }
 
-    let resolved = resolve_uncached(spec, cache_dir, timeout, logger, sources, url_for, exists)
+    let resolved = resolve_uncached(spec, cache_dir, timeout, sources, url_for, exists)
         .ok_or_else(|| {
             unsupported(
                 "no matching MongoDB release with a build for this system was found \
@@ -254,9 +251,7 @@ fn resolve_with(
                     .into(),
             )
         })?;
-    logger.info(format!(
-        "Resolved MongoDB version \"{version}\" to {resolved}"
-    ));
+    info!(target: TARGET, "Resolved MongoDB version \"{version}\" to {resolved}");
     *memo = Some(resolved.clone());
     Ok(resolved)
 }
@@ -265,7 +260,6 @@ fn resolve_uncached(
     spec: VersionSpec,
     cache_dir: &Path,
     timeout: Duration,
-    logger: &Logger,
     sources: &[&str],
     url_for: &dyn Fn(&str) -> Option<String>,
     exists: &dyn Fn(&str, Duration) -> bool,
@@ -274,7 +268,7 @@ fn resolve_uncached(
     let mut candidates = Vec::new();
     let mut any_catalog = false;
     for source in sources {
-        let Some(catalog) = load(source, cache_dir, timeout, logger) else {
+        let Some(catalog) = load(source, cache_dir, timeout) else {
             continue;
         };
         any_catalog = true;
@@ -309,7 +303,10 @@ fn resolve_uncached(
 
     // Last resort, e.g. offline with a stale catalog lacking that series.
     if !any_catalog {
-        logger.warn("MongoDB's catalog is unreachable; looking for a cached mongod binary");
+        warn!(
+            target: TARGET,
+            "MongoDB's catalog is unreachable; looking for a cached mongod binary"
+        );
     }
     newest_cached_binary(spec, cache_dir, url_for)
 }
@@ -348,7 +345,7 @@ fn index_path(cache_dir: &Path, source: &str) -> PathBuf {
 
 /// The catalog at `source`: from a fresh index, else downloaded (or
 /// revalidated) and indexed, else from a stale index.
-fn load(source: &str, cache_dir: &Path, timeout: Duration, logger: &Logger) -> Option<Catalog> {
+fn load(source: &str, cache_dir: &Path, timeout: Duration) -> Option<Catalog> {
     let path = index_path(cache_dir, source);
     let cached = fs::File::open(&path).ok().and_then(|f| {
         let fresh = f
@@ -368,19 +365,19 @@ fn load(source: &str, cache_dir: &Path, timeout: Duration, logger: &Logger) -> O
     };
     match fetch(source, etag.as_deref(), timeout) {
         Ok(Fetched::NotModified) => {
-            logger.debug(format!("{source} is unchanged"));
+            debug!(target: TARGET, "{source} is unchanged");
             touch(&path);
             stale
         }
         Ok(Fetched::Catalog(catalog, etag)) => {
-            logger.debug(format!("downloaded {source}"));
+            debug!(target: TARGET, "downloaded {source}");
             if let Err(e) = save_index(&path, &catalog, etag.as_deref()) {
-                logger.warn(format!("error caching {source}: {e}"));
+                warn!(target: TARGET, "error caching {source}: {e}");
             }
             Some(catalog)
         }
         Err(e) => {
-            logger.warn(format!("error downloading {source}: {e}"));
+            warn!(target: TARGET, "error downloading {source}: {e}");
             stale
         }
     }
@@ -455,7 +452,6 @@ fn probe(url: &str, timeout: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::logger::LogLevel;
     use std::cell::RefCell;
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -495,10 +491,6 @@ mod tests {
 
     fn catalog(versions: &[(&str, bool, &[&str])]) -> Catalog {
         Catalog::from_json(json(versions).as_bytes()).unwrap()
-    }
-
-    fn silent() -> Logger {
-        Logger::new(LogLevel::Silent)
     }
 
     const FIXTURE: &[(&str, bool, &[&str])] = &[
@@ -627,17 +619,8 @@ mod tests {
     fn downloads_caches_and_revalidates_the_catalog() {
         let (source, served) = serve("current", json(FIXTURE));
         let cache = tempfile::tempdir().unwrap();
-        let resolve = |v: &str| {
-            resolve_with(
-                v,
-                cache.path(),
-                T,
-                &silent(),
-                &[&source],
-                &on("u2404"),
-                &no_probe,
-            )
-        };
+        let resolve =
+            |v: &str| resolve_with(v, cache.path(), T, &[&source], &on("u2404"), &no_probe);
         assert_eq!(resolve("8.0").unwrap(), "8.0.40");
         assert_eq!(served.load(Ordering::SeqCst), 1);
 
@@ -668,7 +651,6 @@ mod tests {
             "7.0.14",
             cache.path(),
             T,
-            &silent(),
             &unreachable,
             &on("u2404"),
             &no_probe,
@@ -687,7 +669,6 @@ mod tests {
             "7.0",
             cache.path(),
             T,
-            &silent(),
             &[&current, &full],
             &on("u2004"),
             &no_probe,
@@ -704,7 +685,6 @@ mod tests {
             "9.0",
             cache.path(),
             T,
-            &silent(),
             &[&current, &full],
             &on("amzn2"),
             &exists,
@@ -719,7 +699,6 @@ mod tests {
             "6.0",
             cache.path(),
             T,
-            &silent(),
             &[&current, &full],
             &on("amzn2"),
             &|_, _| false,
@@ -748,7 +727,6 @@ mod tests {
             "8.0",
             cache.path(),
             T,
-            &silent(),
             &[unreachable],
             &on("u2404"),
             &no_probe,
@@ -769,26 +747,10 @@ mod tests {
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("mongod"), "").unwrap();
         }
-        let v = resolve_with(
-            "8",
-            cache.path(),
-            T,
-            &silent(),
-            &[unreachable],
-            &host,
-            &no_probe,
-        );
+        let v = resolve_with("8", cache.path(), T, &[unreachable], &host, &no_probe);
         // 8.0.40 is cached for another host only.
         assert_eq!(v.unwrap(), "8.0.5");
-        let err = resolve_with(
-            "9",
-            cache.path(),
-            T,
-            &silent(),
-            &[unreachable],
-            &host,
-            &no_probe,
-        );
+        let err = resolve_with("9", cache.path(), T, &[unreachable], &host, &no_probe);
         assert!(err.is_err());
     }
 
@@ -810,16 +772,8 @@ mod tests {
                 .map(|_| {
                     s.spawn(|| {
                         barrier.wait();
-                        resolve_with(
-                            "8.0",
-                            cache.path(),
-                            T,
-                            &silent(),
-                            &[&source],
-                            &on("u2404"),
-                            &no_probe,
-                        )
-                        .unwrap()
+                        resolve_with("8.0", cache.path(), T, &[&source], &on("u2404"), &no_probe)
+                            .unwrap()
                     })
                 })
                 .collect();
@@ -857,7 +811,6 @@ mod tests {
                 v,
                 cache.path(),
                 T,
-                &silent(),
                 &[&current, &full],
                 &on("u2004"),
                 &|_, _| false,
@@ -881,7 +834,6 @@ mod tests {
             "latest",
             cache.path(),
             T,
-            &silent(),
             &[&only_current, &unused_full],
             &on("u2404"),
             &no_probe,
@@ -907,7 +859,6 @@ mod tests {
             "8.0",
             cache.path(),
             T,
-            &silent(),
             &[&current, &full],
             &on("u2004"),
             &exists,
@@ -932,30 +883,14 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("mongod"), "").unwrap();
 
-        let v = resolve_with(
-            "4.2",
-            cache.path(),
-            T,
-            &silent(),
-            &[current, full],
-            &host,
-            &no_probe,
-        );
+        let v = resolve_with("4.2", cache.path(), T, &[current, full], &host, &no_probe);
         assert_eq!(v.unwrap(), "4.2.25");
     }
 
     #[test]
     fn rejects_malformed_versions() {
         let cache = tempfile::tempdir().unwrap();
-        let err = resolve_with(
-            "8.x",
-            cache.path(),
-            T,
-            &silent(),
-            &[],
-            &on("u2404"),
-            &no_probe,
-        );
+        let err = resolve_with("8.x", cache.path(), T, &[], &on("u2404"), &no_probe);
         assert!(
             matches!(err, Err(Error::UnsupportedMongoVersion { .. })),
             "{err:?}"

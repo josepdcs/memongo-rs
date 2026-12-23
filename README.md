@@ -24,7 +24,7 @@ This crate is a Rust port of [tryvium-travels/memongo](https://github.com/tryviu
 
 ```toml
 [dev-dependencies]
-memongo = "0.3"
+memongo = "0.4"
 mongodb = { version = "3", features = ["sync"] }
 ```
 
@@ -61,7 +61,7 @@ Runnable versions live in [`examples/`](examples):
 
 ```sh
 cargo run --example basic                    # start, insert, read back
-cargo run --example options                  # replica set + custom logger
+cargo run --example options                  # replica set + tracing logs
 cargo run --example shared                   # one server shared by several tests
 cargo run --example async --features tokio   # async API + async driver
 ```
@@ -86,11 +86,13 @@ The returned `Server` exposes:
 | `port()` | The port mongod listens on. |
 | `uri()` | `mongodb://localhost:PORT` |
 | `uri_with_random_db()` | `mongodb://localhost:PORT/<random name>` — handy to isolate each test in its own database on a shared server. |
+| `credentials()` | `(username, password)` of the root user created with `Options::root_user`, if any. |
+| `uri_with_credentials()` | `uri()` with the root user's credentials and `authSource=admin` (same as `uri()` without one). |
 | `version()` | The exact MongoDB version running (e.g. `Some("8.0.40")` when `"8.0"` was requested). |
 | `replica_set()` | `Some("rs0")` when started with `Options::replica_set(true)`. |
 | `is_running()` | Whether mongod is still running (`false` after `stop()` or if it crashed). |
 | `pid()` | Process id of `mongod` (`None` once stopped). |
-| `stop()` | Stops mongod and removes its data now. Safe to call repeatedly; also called on drop. |
+| `stop()` | Stops mongod and removes its data now: `SIGTERM`, then `SIGKILL` after `shutdown_timeout`. Safe to call repeatedly; also done on drop, waiting 500 ms at most. |
 
 ### Versions
 
@@ -132,9 +134,9 @@ fn a_test() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-- Callers with the same configuration (version, replica set, auth, port, binary source and cache, including the environment variables they default to) share a server; a different configuration gets its own. The logger and timeouts are not part of it.
+- Callers with the same configuration (version, replica set, auth, root user, extra arguments, storage engine, port, binary source and cache, including the environment variables they default to) share a server; a different configuration gets its own. Timeouts are not part of it.
 - Concurrent callers wait for the first start and all get its result, error included; a later call retries. If mongod crashes, the next call starts a new one.
-- The server is never dropped: when the test process exits, a watcher process stops mongod and removes its data (within about a second).
+- The server is never dropped: when the test process exits, a watcher process stops mongod (`SIGTERM`, then `SIGKILL` after the `shutdown_timeout` of the caller that started it) and removes its data.
 - With `cargo test`, the tests of each test binary share a server; with `cargo nextest`, every test runs in its own process and gets its own.
 
 ### Options
@@ -143,16 +145,17 @@ fn a_test() -> Result<(), Box<dyn std::error::Error>> {
 
 ```rust
 use std::time::Duration;
-use memongo::{LogLevel, Options};
+use memongo::Options;
 
 let server = Options::new("8.0.4")
     .replica_set(true)                      // single-node replica set (needed for transactions)
     .auth(false)                            // pass --auth to mongod
     .port(0)                                // 0 = free port chosen by the OS
     .cache_path("/tmp/memongo-cache")
-    .log_level(LogLevel::Warn)
+    .extra_args(["--notablescan"])          // appended to mongod's arguments
     .startup_timeout(Duration::from_secs(30))
     .download_timeout(Duration::from_secs(300))
+    .shutdown_timeout(Duration::from_secs(5))
     .start()?;
 ```
 
@@ -167,25 +170,68 @@ let server = Options::new("8.0.4")
 | `replica_set(bool)` | Run as a single-node replica set (`rs0`); startup waits until it is a writable primary. Needed for transactions and change streams. |
 | `port(u16)` | Port to listen on; `0` picks a free one (retried if another process grabs it first). |
 | `auth(bool)` | Start with `--auth` (a keyfile is generated automatically when combined with a replica set). |
-| `logger(Logger)` / `log_level(LogLevel)` | Custom [`Logger`] sink and verbosity (`Debug`, `Info`, `Warn`, `Silent`). |
+| `root_user(username, password)` | Create a root user right after startup; implies `auth(true)`. |
+| `extra_args(args)` | Extra command-line arguments for mongod. Don't repeat the ones memongo manages (`--dbpath`, `--port`, `--storageEngine`, `--bind_ip`, `--replSet`, `--auth`, `--keyFile`). |
+| `storage_engine(name)` | Force a storage engine instead of choosing it from the version and `replica_set`. |
 | `startup_timeout(Duration)` | How long to wait for mongod to become ready: version detection, startup and replica set initiation (download time excluded). Default 10 s. |
 | `download_timeout(Duration)` | Maximum time to download the mongod tarball; it also fails after 60 s without receiving data. Default 10 min. |
+| `shutdown_timeout(Duration)` | How long `stop()` waits after `SIGTERM` before `SIGKILL`; drop waits 500 ms at most. Default 5 s. |
 
-### Custom logging
+### Authentication
 
 ```rust
-use std::sync::{Arc, Mutex};
-use memongo::{LogLevel, Logger, Options};
-
-let lines = Arc::new(Mutex::new(Vec::<String>::new()));
-let sink = lines.clone();
-
-let server = Options::new("7.0.14")
-    .logger(Logger::with_sink(LogLevel::Debug, move |l| {
-        sink.lock().unwrap().push(l.to_string())
-    }))
+let server = memongo::Options::new("8.0.4")
+    .root_user("root", "secret")
     .start()?;
+let client = mongodb::sync::Client::with_uri_str(server.uri_with_credentials())?;
 ```
+
+## Logging
+
+memongo emits [`tracing`](https://docs.rs/tracing) events and prints **nothing** unless you install a subscriber.
+
+| Target | Events |
+| --- | --- |
+| `memongo` | memongo's own messages: download, startup, shutdown and warnings. |
+| `memongo::mongod` | Every line mongod writes to stdout and stderr, at `debug` level. |
+
+Startup events are inside a `memongo_start` span (`port`, `version`, `replica_set`), and mongod's lines inside a `mongod` span (`port`).
+
+With [`tracing-subscriber`](https://docs.rs/tracing-subscriber) (feature `env-filter`):
+
+```rust
+tracing_subscriber::fmt()
+    .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+    .init();
+```
+
+```sh
+RUST_LOG=memongo=info cargo run                          # memongo and, at this level, no mongod output
+RUST_LOG=memongo=debug,memongo::mongod=off cargo run     # memongo's details only
+RUST_LOG=memongo::mongod=debug cargo run                 # mongod's output only
+```
+
+In tests, [`test-log`](https://docs.rs/test-log) installs the subscriber for you:
+
+```toml
+[dev-dependencies]
+test-log = { version = "0.2", default-features = false, features = ["trace"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+```
+
+```rust
+#[test_log::test]
+fn a_test() {
+    let server = memongo::start("8.0.4").unwrap();
+}
+```
+
+```sh
+RUST_LOG=memongo=info cargo test -- --nocapture
+```
+
+- A server's events, including those of memongo's internal threads, go to the subscriber of the thread that starts it, so scoped subscribers (`tracing::subscriber::with_default`) work too. A shared server's mongod output goes to the subscriber of the caller that started it.
+- Without any `tracing` subscriber, the events are forwarded to the [`log`](https://docs.rs/log) crate, so `env_logger` and friends work as well.
 
 ### Async tests
 
@@ -193,7 +239,7 @@ The synchronous API works in async tests, but blocks the calling thread while mo
 
 ```toml
 [dev-dependencies]
-memongo = { version = "0.3", features = ["tokio"] }
+memongo = { version = "0.4", features = ["tokio"] }
 ```
 
 ```rust
@@ -222,7 +268,7 @@ let server = Options::default()
 
 ### Error handling
 
-All fallible functions return `memongo::Result<T>` with `memongo::Error`, e.g. `MissingVersion`, `UnsupportedSystem`, `UnsupportedMongoVersion`, `Download`, `Startup`, `StartupTimeout`, `Replica` and `Io`. `Startup` errors include mongod's last output lines. The enum is `#[non_exhaustive]`.
+All fallible functions return `memongo::Result<T>` with `memongo::Error`, e.g. `MissingVersion`, `UnsupportedSystem`, `UnsupportedMongoVersion`, `Download`, `Startup`, `StartupTimeout`, `Replica`, `CreateUser` and `Io`. `Startup` errors include mongod's last output lines. The enum is `#[non_exhaustive]`.
 
 ## Environment variables
 

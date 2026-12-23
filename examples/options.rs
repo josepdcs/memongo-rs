@@ -1,24 +1,24 @@
-//! Starts MongoDB with custom options: replica set, quiet logger and a
-//! capturing sink.
+//! Starts MongoDB with custom options (a replica set) and shows memongo's
+//! `tracing` events. Set e.g. `RUST_LOG=memongo=debug` to see more.
 //!
 //! Run with: `cargo run --example options`
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use memongo::{LogLevel, Logger, Options};
+use memongo::Options;
 use mongodb::bson::doc;
 use mongodb::sync::Client;
+use tracing_subscriber::EnvFilter;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let logs = Arc::new(Mutex::new(Vec::<String>::new()));
-    let sink = logs.clone();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| "memongo=info".into()),
+        )
+        .init();
 
     let server = Options::new("7.0.14")
         .replica_set(true)
         .startup_timeout(Duration::from_secs(30))
-        .logger(Logger::with_sink(LogLevel::Debug, move |l| {
-            sink.lock().unwrap().push(l.to_string())
-        }))
         .start()?;
 
     println!("listening on port {}", server.port());
@@ -31,6 +31,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .count_documents(doc! {})
             .run()?
     );
-    println!("captured {} log lines", logs.lock().unwrap().len());
     Ok(())
 }

@@ -1,6 +1,6 @@
 [package]
 name = "memongo"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.94.1"
 description = "Spin up a real, ephemeral MongoDB server for tests: downloads, caches, starts and cleans up mongod automatically"
@@ -27,6 +27,7 @@ tar = "0.4.47"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.55.0", default-features = false, features = ["sync"], optional = true }
+tracing = { version = "0.1.44", default-features = false, features = ["std", "log"] }
 url = "2.5.9"
 
 [features]
@@ -34,7 +35,9 @@ url = "2.5.9"
 tokio = ["dep:tokio"]
 
 [dev-dependencies]
+log = "0.4"
 tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "time"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [[example]]
 name = "async"
