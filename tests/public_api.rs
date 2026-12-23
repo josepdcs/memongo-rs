@@ -310,3 +310,37 @@ mod with_fake_mongod {
         ));
     }
 }
+
+/// Needs a real mongod: runs only with `MEMONGO_MONGOD_BIN` set.
+#[test]
+fn root_user_can_run_privileged_commands() {
+    let Some(bin) = std::env::var_os("MEMONGO_MONGOD_BIN") else {
+        return;
+    };
+    for replica_set in [false, true] {
+        let server = Options::default()
+            .mongod_bin(bin.clone())
+            .log_level(LogLevel::Silent)
+            .replica_set(replica_set)
+            .root_user("root", "p%40ss@/w:rd")
+            .extra_args(["--setParameter", "enableTestCommands=1"])
+            .start()
+            .unwrap();
+        assert_eq!(server.credentials(), Some(("root", "p%40ss@/w:rd")));
+
+        let anonymous = mongodb::sync::Client::with_uri_str(server.uri()).unwrap();
+        assert!(anonymous.list_database_names().run().is_err());
+
+        let client = mongodb::sync::Client::with_uri_str(server.uri_with_credentials()).unwrap();
+        let admin = client.database("admin");
+        admin
+            .run_command(mongodb::bson::doc! { "listDatabases": 1 })
+            .run()
+            .unwrap();
+        let reply = admin
+            .run_command(mongodb::bson::doc! { "getParameter": 1, "enableTestCommands": 1 })
+            .run()
+            .unwrap();
+        assert_eq!(reply.get_bool("enableTestCommands"), Ok(true));
+    }
+}
