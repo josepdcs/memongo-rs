@@ -41,8 +41,24 @@
 //! ```
 //!
 //! See [`Options`] for all configuration knobs (replica sets, auth, custom
-//! binaries, cache location, logging, ...) and the environment variables
-//! that override them.
+//! binaries, cache location, ...) and the environment variables that
+//! override them.
+//!
+//! # Logging
+//!
+//! memongo emits [`tracing`](https://docs.rs/tracing) events: its own with
+//! target `memongo`, and mongod's output, at `debug` level, with target
+//! `memongo::mongod`. Nothing is printed unless a subscriber (or a `log`
+//! logger) is installed, e.g. with `tracing-subscriber`:
+//!
+//! ```
+//! tracing_subscriber::fmt()
+//!     .with_env_filter("memongo=info")
+//!     .init();
+//! ```
+//!
+//! The events of a server, including those of memongo's own threads, go to
+//! the subscriber of the thread that starts it.
 //!
 //! # Async
 //!
@@ -59,7 +75,7 @@
 )]
 //!
 //! ```toml
-//! memongo = { version = "0.3", features = ["tokio"] }
+//! memongo = { version = "0.4", features = ["tokio"] }
 //! ```
 //!
 //! Only Linux and macOS are supported.
@@ -67,16 +83,15 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod error;
-mod logger;
 pub mod mongobin;
 mod monitor;
 mod options;
 mod random;
 mod server;
 mod shared;
+mod trace;
 
 pub use error::{Error, Result};
-pub use logger::{LogLevel, Logger};
 pub use options::Options;
 pub use random::{DB_NAME_CHARS, DB_NAME_LEN, random_database};
 pub use server::{Server, start, start_with_options};

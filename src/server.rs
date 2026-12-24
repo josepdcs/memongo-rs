@@ -13,12 +13,14 @@ use mongodb::bson::doc;
 use mongodb::options::ClientOptions;
 use regex::Regex;
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process, waitid};
+use tracing::field::Empty;
+use tracing::{Span, debug, info, info_span, warn};
 
 use crate::error::{Error, Result};
-use crate::logger::Logger;
 use crate::monitor;
 use crate::options::{Options, Redacted};
 use crate::random::random_database;
+use crate::trace::{MONGOD_TARGET, TARGET, with_dispatcher};
 
 const REPLICA_SET_NAME: &str = "rs0";
 const PORT_ATTEMPTS: usize = 3;
@@ -34,7 +36,6 @@ pub struct Server {
     /// Behind a mutex so that a shared `&'static Server` can check and
     /// release its processes and files without being dropped.
     procs: Mutex<Processes>,
-    logger: Logger,
     port: u16,
     replica_set: Option<String>,
     version: Option<String>,
@@ -110,7 +111,7 @@ pub fn start_with_options(opts: Options) -> Result<Server> {
     // panic if run on a thread driving an async runtime.
     let start = thread::Builder::new()
         .name("memongo-start".into())
-        .spawn(move || start_blocking(opts))?;
+        .spawn(with_dispatcher(move || start_blocking(opts)))?;
     match start.join() {
         Ok(r) => r,
         Err(panic) => std::panic::resume_unwind(panic),
@@ -134,14 +135,14 @@ pub async fn start_with_options_async(opts: Options) -> Result<Server> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     thread::Builder::new()
         .name("memongo-start".into())
-        .spawn(move || {
+        .spawn(with_dispatcher(move || {
             let result = catch_unwind(AssertUnwindSafe(|| start_blocking(opts)));
             // If the receiver is gone, stop the server right here: we are
             // already off the async runtime.
             if let Err(mut undelivered) = tx.send(Delivery(Some(result))) {
                 drop(undelivered.0.take());
             }
-        })?;
+        }))?;
     match rx.await.map(|mut d| d.0.take()) {
         Ok(Some(Ok(result))) => result,
         Ok(Some(Err(panic))) => resume_unwind(panic),
@@ -166,7 +167,7 @@ impl Drop for Delivery {
             // dropped right here instead.
             let _ = thread::Builder::new()
                 .name("memongo-cleanup".into())
-                .spawn(move || drop(server));
+                .spawn(with_dispatcher(move || drop(server)));
         }
     }
 }
@@ -179,19 +180,32 @@ fn spawn_named<T: Send + 'static>(
 ) -> thread::JoinHandle<T> {
     thread::Builder::new()
         .name(name.into())
-        .spawn(f)
+        .spawn(with_dispatcher(f))
         .expect("failed to spawn thread")
 }
 
 /// Downloads and starts mongod on the calling thread, which must not be
 /// driving an async runtime (see [`start_with_options`]).
 pub(crate) fn start_blocking(mut opts: Options) -> Result<Server> {
+    let span = info_span!(
+        target: TARGET,
+        "memongo_start",
+        port = Empty,
+        version = Empty,
+        replica_set = opts.replica_set,
+    );
+    let _entered = span.enter();
+
     let auto_port = opts.fill_defaults()?;
-    let logger = opts.get_logger();
-    logger.info(format!("Starting MongoDB with options {opts:?}"));
+    span.record("port", opts.port);
+    let exact = crate::mongobin::catalog::is_exact(&opts.mongo_version);
+    if exact {
+        span.record("version", opts.mongo_version.as_str());
+    }
+    info!(target: TARGET, "Starting MongoDB with options {opts:?}");
 
     let bin_path = opts.get_or_download_bin_path()?;
-    logger.debug(format!("Using binary {}", bin_path.display()));
+    debug!(target: TARGET, "Using binary {}", bin_path.display());
 
     // Everything after acquiring the binary shares the startup budget:
     // version detection, every launch attempt and replica set setup.
@@ -200,32 +214,36 @@ pub(crate) fn start_blocking(mut opts: Options) -> Result<Server> {
     // Unknown, or partial (`"8.0"`) with a local binary or custom URL. A
     // partial version is dropped first: if detection fails, the
     // unknown-version fallback (wiredTiger) applies, not the series' engine.
-    if !crate::mongobin::catalog::is_exact(&opts.mongo_version) {
+    if !exact {
         opts.mongo_version.clear();
         match detect_version(&bin_path, deadline) {
             Some(v) => {
-                logger.debug(format!("Detected mongod version {v}"));
+                span.record("version", v.as_str());
+                debug!(target: TARGET, "Detected mongod version {v}");
                 opts.mongo_version = v;
             }
-            None => logger.warn(format!(
+            None => warn!(
+                target: TARGET,
                 "could not detect the version of {}; assuming MongoDB 7.0+",
                 bin_path.display()
-            )),
+            ),
         }
     }
 
     let mut attempt = 1;
     loop {
-        match launch(&opts, &bin_path, deadline, &logger) {
+        match launch(&opts, &bin_path, deadline) {
             Err(Error::Startup(msg))
                 if auto_port && is_addr_in_use(&msg) && attempt < PORT_ATTEMPTS =>
             {
                 attempt += 1;
                 opts.port = crate::options::get_free_port().map_err(Error::FreePort)?;
-                logger.warn(format!(
+                span.record("port", opts.port);
+                warn!(
+                    target: TARGET,
                     "port was taken before mongod could bind it; retrying on port {}",
                     opts.port
-                ));
+                );
             }
             r => return r,
         }
@@ -289,7 +307,7 @@ fn is_addr_in_use(msg: &str) -> bool {
     msg.starts_with(ADDR_IN_USE)
 }
 
-fn launch(opts: &Options, bin_path: &Path, deadline: Instant, logger: &Logger) -> Result<Server> {
+fn launch(opts: &Options, bin_path: &Path, deadline: Instant) -> Result<Server> {
     // Even the ephemeralForTest engine needs a dbpath.
     let db_dir = tempfile::Builder::new()
         .prefix("memongo-")
@@ -335,7 +353,7 @@ fn launch(opts: &Options, bin_path: &Path, deadline: Instant, logger: &Logger) -
     args.extend(["--storageEngine".into(), engine.into()]);
     args.extend(opts.extra_args.iter().cloned());
 
-    logger.debug(format!("Starting mongod with args {args:?}"));
+    debug!(target: TARGET, "Starting mongod with args {args:?}");
     let child = spawn(
         Command::new(bin_path)
             .args(&args)
@@ -351,7 +369,6 @@ fn launch(opts: &Options, bin_path: &Path, deadline: Instant, logger: &Logger) -
             keyfile,
             ..Default::default()
         }),
-        logger: logger.clone(),
         port: opts.port,
         replica_set: None,
         credentials: None,
@@ -367,7 +384,7 @@ fn launch(opts: &Options, bin_path: &Path, deadline: Instant, logger: &Logger) -
         child.map_err(|e| Error::Startup(format!("error running {}: {e}", bin_path.display())))?,
     );
 
-    // Install the watcher first, before running any other code (the logger
+    // Install the watcher first, before running any other code (a subscriber
     // can block): it kills mongod and removes its files if this process
     // dies, so mongod isn't reparented under init and no data is left behind.
     let mut cleanup: Vec<&Path> = procs.db_dir.iter().map(PathBuf::as_path).collect();
@@ -377,11 +394,11 @@ fn launch(opts: &Options, bin_path: &Path, deadline: Instant, logger: &Logger) -
     procs.watcher_pipe = Some(pipe);
 
     let (tx, rx) = mpsc::channel();
-    spawn_stdout_handler(child.stdout.take().expect("piped"), logger.clone(), tx);
-    spawn_stderr_handler(child.stderr.take().expect("piped"), logger.clone());
-    logger.debug("Started mongod and its watcher");
-
-    logger.debug("Started watcher; waiting for mongod to report port number");
+    // Not a child of the startup span: the readers live as long as mongod.
+    let output_span = info_span!(target: MONGOD_TARGET, parent: None, "mongod", port = opts.port);
+    spawn_stdout_handler(child.stdout.take().expect("piped"), output_span.clone(), tx);
+    spawn_stderr_handler(child.stderr.take().expect("piped"), output_span);
+    debug!(target: TARGET, "Started mongod and its watcher; waiting for its port number");
     let startup = Instant::now();
 
     server.port = match rx.recv_timeout(deadline.saturating_duration_since(startup)) {
@@ -390,20 +407,21 @@ fn launch(opts: &Options, bin_path: &Path, deadline: Instant, logger: &Logger) -
         Err(_) => return Err(Error::StartupTimeout),
     };
 
-    logger.debug(format!(
+    debug!(
+        target: TARGET,
         "mongod started up and reported a port number after {:?}",
         startup.elapsed()
-    ));
+    );
 
     if opts.replica_set {
-        init_replica_set_within(server.port, deadline, logger)?;
+        init_replica_set_within(server.port, deadline)?;
         server.replica_set = Some(REPLICA_SET_NAME.into());
-        logger.debug("Started mongo replica");
+        debug!(target: TARGET, "Started mongo replica");
     }
     if let Some((user, password)) = &opts.root_user {
-        create_root_user_within(server.port, user, password, deadline, logger)?;
+        create_root_user_within(server.port, user, password, deadline)?;
         server.credentials = Some(Credentials(user.clone(), password.clone()));
-        logger.debug("Created root user");
+        debug!(target: TARGET, "Created root user");
     }
     Ok(server)
 }
@@ -421,13 +439,7 @@ fn write_keyfile(path: &Path) -> std::io::Result<()> {
 
 /// Creates the root user through the localhost exception, on a helper thread
 /// so that `deadline` is enforced (see [`init_replica_set_within`]).
-fn create_root_user_within(
-    port: u16,
-    user: &str,
-    password: &str,
-    deadline: Instant,
-    logger: &Logger,
-) -> Result<()> {
+fn create_root_user_within(port: u16, user: &str, password: &str, deadline: Instant) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let (user, password) = (user.to_owned(), password.to_owned());
     spawn_named("memongo-root-user", move || {
@@ -437,7 +449,7 @@ fn create_root_user_within(
     match rx.recv_timeout(remaining) {
         Ok(r) => r,
         Err(_) => {
-            logger.warn("timed out creating the root user");
+            warn!(target: TARGET, "timed out creating the root user");
             Err(Error::StartupTimeout)
         }
     }
@@ -471,17 +483,17 @@ fn create_root_user(port: u16, user: &str, password: &str, deadline: Instant) ->
 /// Runs [`init_replica_set`] on a helper thread so that `deadline` is
 /// enforced even if mongod stops responding mid-command. On timeout the
 /// caller drops the `Server`, killing mongod, which unblocks the helper.
-fn init_replica_set_within(port: u16, deadline: Instant, logger: &Logger) -> Result<()> {
+fn init_replica_set_within(port: u16, deadline: Instant) -> Result<()> {
     let (tx, rx) = mpsc::channel();
-    let log = logger.clone();
+    let span = Span::current();
     spawn_named("memongo-replica", move || {
-        let _ = tx.send(init_replica_set(port, deadline, &log));
+        let _ = tx.send(span.in_scope(|| init_replica_set(port, deadline)));
     });
     let remaining = deadline.saturating_duration_since(Instant::now());
     match rx.recv_timeout(remaining) {
         Ok(r) => r,
         Err(_) => {
-            logger.warn("timed out initiating the replica set");
+            warn!(target: TARGET, "timed out initiating the replica set");
             Err(Error::StartupTimeout)
         }
     }
@@ -489,9 +501,9 @@ fn init_replica_set_within(port: u16, deadline: Instant, logger: &Logger) -> Res
 
 /// Initiates a single-node replica set and waits until the node is a
 /// writable primary, giving up at `deadline`.
-fn init_replica_set(port: u16, deadline: Instant, logger: &Logger) -> Result<()> {
+fn init_replica_set(port: u16, deadline: Instant) -> Result<()> {
     let fail = |what: &str, e: mongodb::error::Error| {
-        logger.warn(format!("error while {what}: {e}"));
+        warn!(target: TARGET, "error while {what}: {e}");
         Error::Replica(format!("{what}: {e}"))
     };
     let remaining = || {
@@ -645,7 +657,7 @@ impl Server {
         // process exits, and release everything else.
         let dead = std::mem::take(&mut *procs);
         drop(procs);
-        release(dead, Duration::ZERO, None);
+        release(dead, Duration::ZERO);
         false
     }
 
@@ -670,14 +682,13 @@ impl Server {
     /// [`stop`](Self::stop) through a shared reference, for shared servers
     /// that are never dropped.
     pub(crate) fn shutdown(&self, grace: Duration) {
-        // Take everything and release the lock before running the logger
+        // Take everything and release the lock before running the subscriber
         // (user code) and blocking on the processes.
         let procs = std::mem::take(&mut *self.procs());
         if let Some(c) = &procs.child {
-            self.logger
-                .debug(format!("Stopping mongod (pid {})", c.id()));
+            debug!(target: TARGET, port = self.port, "Stopping mongod (pid {})", c.id());
         }
-        release(procs, grace, Some(&self.logger));
+        release(procs, grace);
     }
 }
 
@@ -708,9 +719,8 @@ fn terminate(child: &Child, grace: Duration) -> bool {
 /// Stops mongod and the watcher and removes the files. mongod is given `grace`
 /// to exit after SIGTERM before being killed (no SIGTERM if zero). The watcher
 /// is stopped before mongod is reaped: after that its PID may be reused, and
-/// the watcher must not be left able to signal it. Problems are logged to
-/// `logger`, if any.
-fn release(procs: Processes, grace: Duration, logger: Option<&Logger>) {
+/// the watcher must not be left able to signal it.
+fn release(procs: Processes, grace: Duration) {
     let Processes {
         child,
         watcher,
@@ -718,25 +728,15 @@ fn release(procs: Processes, grace: Duration, logger: Option<&Logger>) {
         db_dir,
         keyfile,
     } = procs;
-    let warn = |msg: String| {
-        if let Some(l) = logger {
-            l.warn(msg);
-        }
-    };
     let kill = |name: &str, p: &mut Child| {
         if let Err(e) = p.kill() {
-            warn(format!("error stopping {name} process: {e}"));
+            warn!(target: TARGET, "error stopping {name} process: {e}");
         }
     };
     let mut child = child;
     if let Some(c) = &mut child {
-        if !grace.is_zero()
-            && !terminate(c, grace)
-            && let Some(l) = logger
-        {
-            l.debug(format!(
-                "mongod still running {grace:?} after SIGTERM; killing it"
-            ));
+        if !grace.is_zero() && !terminate(c, grace) {
+            debug!(target: TARGET, "mongod still running {grace:?} after SIGTERM; killing it");
         }
         // No-op if it already exited. Does not reap.
         kill("mongod", c);
@@ -754,7 +754,7 @@ fn release(procs: Processes, grace: Duration, logger: Option<&Logger>) {
     if let Some(dir) = db_dir
         && let Err(e) = fs::remove_dir_all(dir)
     {
-        warn(format!("error removing data directory: {e}"));
+        warn!(target: TARGET, "error removing data directory: {e}");
     }
     if let Some(k) = keyfile {
         let _ = fs::remove_file(k);
@@ -824,11 +824,12 @@ impl StartupPatterns {
     }
 }
 
-/// Relays mongod's stdout to the logger and reports exactly one startup
+/// Relays mongod's stdout to `tracing` and reports exactly one startup
 /// message (port or failure) on `tx`. Failures include mongod's last output
 /// lines to ease diagnosis.
-fn spawn_stdout_handler(stdout: impl Read + Send + 'static, log: Logger, tx: Sender<Startup>) {
+fn spawn_stdout_handler(stdout: impl Read + Send + 'static, span: Span, tx: Sender<Startup>) {
     spawn_named("memongo-stdout", move || {
+        let _entered = span.enter();
         let patterns = StartupPatterns::new();
         let mut recent = VecDeque::with_capacity(STARTUP_OUTPUT_LINES);
         let mut sent = false;
@@ -837,7 +838,7 @@ fn spawn_stdout_handler(stdout: impl Read + Send + 'static, log: Logger, tx: Sen
             Startup::Failed(format!("{msg}; last mongod output:\n{}", lines.join("\n")))
         };
         let read = for_each_line(stdout, |line| {
-            log.debug(format!("[Mongod stdout] {line}"));
+            debug!(target: MONGOD_TARGET, stream = "stdout", "{line}");
             if sent {
                 return;
             }
@@ -858,7 +859,7 @@ fn spawn_stdout_handler(stdout: impl Read + Send + 'static, log: Logger, tx: Sen
             }
         });
         if let Err(e) = read {
-            log.warn(format!("reading mongod stdout failed: {e}"));
+            warn!(target: TARGET, "reading mongod stdout failed: {e}");
         }
         if !sent {
             let _ = tx.send(with_output(
@@ -869,11 +870,15 @@ fn spawn_stdout_handler(stdout: impl Read + Send + 'static, log: Logger, tx: Sen
     });
 }
 
-fn spawn_stderr_handler(stderr: impl Read + Send + 'static, log: Logger) {
+fn spawn_stderr_handler(stderr: impl Read + Send + 'static, span: Span) {
     spawn_named("memongo-stderr", move || {
-        let read = for_each_line(stderr, |l| log.debug(format!("[Mongod stderr] {l}")));
+        let _entered = span.enter();
+        let read = for_each_line(
+            stderr,
+            |line| debug!(target: MONGOD_TARGET, stream = "stderr", "{line}"),
+        );
         if let Err(e) = read {
-            log.warn(format!("reading mongod stderr failed: {e}"));
+            warn!(target: TARGET, "reading mongod stderr failed: {e}");
         }
     });
 }
@@ -955,7 +960,6 @@ mod tests {
     #[cfg(unix)]
     mod with_fake_mongod {
         use super::super::*;
-        use crate::logger::LogLevel;
         use std::os::unix::fs::PermissionsExt;
         use std::time::Duration;
 
@@ -976,7 +980,6 @@ mod tests {
         fn opts(bin: PathBuf) -> Options {
             Options::default()
                 .mongod_bin(bin)
-                .log_level(LogLevel::Silent)
                 .startup_timeout(Duration::from_secs(3))
         }
 

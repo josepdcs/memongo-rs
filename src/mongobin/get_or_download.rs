@@ -10,7 +10,8 @@ use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
 use crate::error::{Error, Result};
-use crate::logger::Logger;
+use crate::trace::TARGET;
+use tracing::{debug, info};
 
 /// Default limit for the whole tarball download, used by
 /// [`Options::download_timeout`](crate::Options::download_timeout).
@@ -35,20 +36,16 @@ const MAX_CHECKSUM_SIZE: u64 = 4096;
 /// The download fails with [`Error::Download`] if it takes longer than
 /// `timeout` (pass [`DEFAULT_DOWNLOAD_TIMEOUT`] if unsure) or if the server
 /// stops sending data for a minute.
-pub fn get_or_download_mongod(
-    url: &str,
-    cache_path: &Path,
-    timeout: Duration,
-    logger: &Logger,
-) -> Result<PathBuf> {
+pub fn get_or_download_mongod(url: &str, cache_path: &Path, timeout: Duration) -> Result<PathBuf> {
     let dir_path = cache_path.join(directory_name_for_url(url)?);
     let mongod_path = dir_path.join("mongod");
 
     if mongod_path.exists() {
-        logger.debug(format!(
+        debug!(
+            target: TARGET,
             "mongod from {url} exists in cache at {}",
             mongod_path.display()
-        ));
+        );
         return Ok(mongod_path);
     }
 
@@ -64,22 +61,24 @@ pub fn get_or_download_mongod(
 
     // Another process may have finished the download while we waited.
     if mongod_path.exists() {
-        logger.debug(format!(
+        debug!(
+            target: TARGET,
             "mongod from {url} was downloaded concurrently to {}",
             mongod_path.display()
-        ));
+        );
         return Ok(mongod_path);
     }
 
-    logger.info(format!(
+    info!(
+        target: TARGET,
         "mongod from {url} does not exist in cache, downloading to {}",
         mongod_path.display()
-    ));
+    );
     let start = Instant::now();
     let deadline = start + timeout;
 
     let client = http_client()?;
-    let expected_sha256 = fetch_sha256(&client, url, CHECKSUM_TIMEOUT.min(timeout), logger);
+    let expected_sha256 = fetch_sha256(&client, url, CHECKSUM_TIMEOUT.min(timeout));
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return Err(Error::Download(format!(
@@ -120,19 +119,20 @@ pub fn get_or_download_mongod(
                 "sha256 mismatch for {url}: expected {expected}, got {actual}"
             )));
         }
-        logger.debug(format!("verified sha256 of {url}"));
+        debug!(target: TARGET, "verified sha256 of {url}");
     }
 
-    logger.debug(format!("Saving mongod to {}", mongod_path.display()));
+    debug!(target: TARGET, "Saving mongod to {}", mongod_path.display());
     tmp.persist(&mongod_path)
         .map_err(|e| Error::Download(format!("error saving mongod: {}", e.error)))?;
     drop(lock);
 
-    logger.info(format!(
+    info!(
+        target: TARGET,
         "finished downloading mongod to {} in {:?}",
         mongod_path.display(),
         start.elapsed()
-    ));
+    );
     Ok(mongod_path)
 }
 
@@ -190,7 +190,6 @@ fn fetch_sha256(
     client: &reqwest::blocking::Client,
     url: &str,
     timeout: Duration,
-    logger: &Logger,
 ) -> Option<String> {
     let sha_url = checksum_url(url)?;
     let mut body = String::new();
@@ -204,9 +203,10 @@ fn fetch_sha256(
         .is_some();
     let hash = ok.then(|| parse_sha256_file(&body)).flatten();
     if hash.is_none() {
-        logger.debug(format!(
+        debug!(
+            target: TARGET,
             "no checksum available at {sha_url}; skipping verification"
-        ));
+        );
     }
     hash
 }
@@ -322,7 +322,6 @@ fn sanitize_filename(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::logger::LogLevel;
     use flate2::{Compression, write::GzEncoder};
 
     #[test]
@@ -414,7 +413,6 @@ mod tests {
             &format!("http://127.0.0.1:{port}/m.tgz"),
             cache.path(),
             Duration::from_millis(500),
-            &Logger::new(LogLevel::Silent),
         )
         .unwrap_err();
         assert!(matches!(err, Error::Download(_)), "{err}");
@@ -472,9 +470,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("mongod"), b"x").unwrap();
 
-        let logger = Logger::new(LogLevel::Silent);
-        let p =
-            get_or_download_mongod(url, cache.path(), DEFAULT_DOWNLOAD_TIMEOUT, &logger).unwrap();
+        let p = get_or_download_mongod(url, cache.path(), DEFAULT_DOWNLOAD_TIMEOUT).unwrap();
         assert_eq!(p, dir.join("mongod"));
     }
 }

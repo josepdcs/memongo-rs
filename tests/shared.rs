@@ -5,9 +5,35 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
-use memongo::{Error, LogLevel, Logger, Options};
+use memongo::{Error, Options};
+
+/// A subscriber passing every warning to `sink`.
+fn warnings(sink: impl Fn(&str) + Send + Sync + 'static) -> tracing::Dispatch {
+    struct Writer(Arc<dyn Fn(&str) + Send + Sync>);
+    impl std::io::Write for Writer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            (self.0)(&String::from_utf8_lossy(buf));
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    // With a single subscriber alive, `tracing` may cache an event as disabled
+    // when a thread without one (other tests here) hits it first.
+    static SECOND: LazyLock<tracing::Dispatch> =
+        LazyLock::new(|| tracing::Dispatch::new(tracing_subscriber::registry()));
+    LazyLock::force(&SECOND);
+    let sink: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(sink);
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || Writer(sink.clone()))
+        .finish()
+        .into()
+}
 
 /// A fake mongod that appends `<pid> <dbpath>` to `<dir>/started` every time
 /// it is launched, then runs `script`. `$DIR` holds `<dir>`; paths are never
@@ -33,7 +59,6 @@ fn ready_on(port: u16) -> String {
 fn opts(bin: PathBuf) -> Options {
     Options::default()
         .mongod_bin(bin)
-        .log_level(LogLevel::Silent)
         .startup_timeout(Duration::from_secs(5))
 }
 
@@ -98,9 +123,8 @@ fn different_configurations_get_different_servers() {
     let dir = tempfile::tempdir().unwrap();
     let bin = fake_mongod(dir.path(), &ready_on(5102));
     let a = opts(bin.clone()).start_shared().unwrap();
-    // Logging and timeouts do not matter...
+    // Timeouts do not matter...
     let same = opts(bin.clone())
-        .log_level(LogLevel::Debug)
         .startup_timeout(Duration::from_secs(9))
         .start_shared()
         .unwrap();
@@ -202,56 +226,40 @@ fn crashing_once(dir: &Path, then: &str) -> PathBuf {
     )
 }
 
-fn warnings() -> (Logger, Arc<Mutex<Vec<String>>>) {
-    let lines = Arc::new(Mutex::new(Vec::new()));
-    let sink = lines.clone();
-    let logger = Logger::with_sink(LogLevel::Warn, move |l| {
-        sink.lock().unwrap().push(l.to_string())
-    });
-    (logger, lines)
-}
-
 #[test]
 fn a_failed_replacement_is_reported_as_such() {
     let dir = tempfile::tempdir().unwrap();
     let bin = crashing_once(dir.path(), "echo 'shutting down with code:1'; exit 1");
-    let (logger, lines) = warnings();
-    let first = opts(bin.clone())
-        .logger(logger.clone())
-        .start_shared()
-        .unwrap();
-    assert!(wait_until(|| !first.is_running()));
+    let lines = Arc::new(Mutex::new(String::new()));
+    let sink = lines.clone();
+    let warnings = warnings(move |line| sink.lock().unwrap().push_str(line));
+    tracing::dispatcher::with_default(&warnings, || {
+        let first = opts(bin.clone()).start_shared().unwrap();
+        assert!(wait_until(|| !first.is_running()));
+        assert!(opts(bin).start_shared().is_err());
+    });
 
-    assert!(opts(bin).logger(logger).start_shared().is_err());
     let lines = lines.lock().unwrap();
-    assert!(
-        lines
-            .iter()
-            .any(|l| l.contains("starting a replacement failed")),
-        "{lines:?}"
-    );
-    assert!(
-        !lines.iter().any(|l| l.contains("was replaced")),
-        "{lines:?}"
-    );
+    assert!(lines.contains("starting a replacement failed"), "{lines}");
+    assert!(!lines.contains("was replaced"), "{lines}");
 }
 
 #[test]
-fn a_panicking_logger_does_not_undo_a_replacement() {
+fn a_panicking_subscriber_does_not_undo_a_replacement() {
     let dir = tempfile::tempdir().unwrap();
     let bin = crashing_once(dir.path(), &ready_on(5110));
-    let logger = Logger::with_sink(LogLevel::Warn, |l| {
-        assert!(!l.contains("was replaced"), "logger panics");
-    });
-    let first = opts(bin.clone())
-        .logger(logger.clone())
-        .start_shared()
-        .unwrap();
+    let panics = warnings(|line| assert!(!line.contains("was replaced"), "subscriber panics"));
+    let first = opts(bin.clone()).start_shared().unwrap();
     assert!(wait_until(|| !first.is_running()));
 
-    // The replacement starts, then the logger panics while reporting it.
-    let o = opts(bin.clone()).logger(logger);
-    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| o.start_shared())).is_err());
+    // The replacement starts, then the subscriber panics while reporting it.
+    let o = opts(bin.clone());
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tracing::dispatcher::with_default(&panics, || o.start_shared())
+        }))
+        .is_err()
+    );
 
     // The published replacement is still the shared server.
     let second = opts(bin).start_shared().unwrap();

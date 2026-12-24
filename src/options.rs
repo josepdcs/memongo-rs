@@ -6,7 +6,6 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::error::{Error, Result};
-use crate::logger::{LogLevel, Logger};
 use crate::mongobin::{self, catalog};
 
 /// Configuration options for a launched MongoDB binary.
@@ -64,12 +63,6 @@ pub struct Options {
     /// `MEMONGO_MONGOD_BIN`).
     pub mongod_bin: Option<PathBuf>,
 
-    /// Logger for messages. Defaults to printing to stdout at `log_level`.
-    pub logger: Option<Logger>,
-
-    /// Level to log at. Defaults to [`LogLevel::Info`].
-    pub log_level: LogLevel,
-
     /// How long to wait for mongod to become ready, excluding download time.
     /// It covers detecting the version (when `mongo_version` is empty),
     /// starting mongod (including port collision retries) and, with
@@ -125,8 +118,6 @@ impl fmt::Debug for Options {
             mongo_version,
             download_url,
             mongod_bin,
-            logger,
-            log_level,
             startup_timeout,
             download_timeout,
             shutdown_timeout,
@@ -142,8 +133,6 @@ impl fmt::Debug for Options {
             .field("mongo_version", mongo_version)
             .field("download_url", download_url)
             .field("mongod_bin", mongod_bin)
-            .field("logger", logger)
-            .field("log_level", log_level)
             .field("startup_timeout", startup_timeout)
             .field("download_timeout", download_timeout)
             .field("shutdown_timeout", shutdown_timeout)
@@ -266,18 +255,6 @@ impl Options {
         self
     }
 
-    /// Sets [`logger`](Self::logger).
-    pub fn logger(mut self, logger: Logger) -> Self {
-        self.logger = Some(logger);
-        self
-    }
-
-    /// Sets [`log_level`](Self::log_level).
-    pub fn log_level(mut self, level: LogLevel) -> Self {
-        self.log_level = level;
-        self
-    }
-
     /// Sets [`startup_timeout`](Self::startup_timeout).
     pub fn startup_timeout(mut self, timeout: Duration) -> Self {
         self.startup_timeout = timeout;
@@ -380,12 +357,8 @@ impl Options {
                                 t if t.is_zero() => mongobin::DEFAULT_DOWNLOAD_TIMEOUT,
                                 t => t,
                             };
-                            self.mongo_version = catalog::resolve_version(
-                                &self.mongo_version,
-                                cache,
-                                timeout,
-                                &self.get_logger(),
-                            )?;
+                            self.mongo_version =
+                                catalog::resolve_version(&self.mongo_version, cache, timeout)?;
                             Some(derived_download_url(&self.mongo_version)?)
                         }
                     },
@@ -404,12 +377,6 @@ impl Options {
         Ok(())
     }
 
-    pub(crate) fn get_logger(&self) -> Logger {
-        self.logger
-            .clone()
-            .unwrap_or_else(|| Logger::new(self.log_level))
-    }
-
     pub(crate) fn get_or_download_bin_path(&self) -> Result<PathBuf> {
         if let Some(bin) = &self.mongod_bin {
             return Ok(bin.clone());
@@ -419,7 +386,7 @@ impl Options {
             .download_url
             .as_deref()
             .expect("filled by fill_defaults");
-        mongobin::get_or_download_mongod(url, cache, self.download_timeout, &self.get_logger())
+        mongobin::get_or_download_mongod(url, cache, self.download_timeout)
     }
 }
 
@@ -495,15 +462,12 @@ mod tests {
 
     #[test]
     fn builder_sets_every_field() {
-        let logger = Logger::new(LogLevel::Silent);
         let o = Options::new("8.0.4")
             .replica_set(true)
             .port(4321)
             .cache_path("/tmp/c")
             .download_url("https://example.com/m.tgz")
             .mongod_bin("/usr/bin/mongod")
-            .logger(logger)
-            .log_level(LogLevel::Warn)
             .startup_timeout(Duration::from_secs(5))
             .download_timeout(Duration::from_secs(50))
             .auth(true)
@@ -519,8 +483,6 @@ mod tests {
         assert_eq!(o.cache_path.as_deref(), Some("/tmp/c".as_ref()));
         assert_eq!(o.download_url.as_deref(), Some("https://example.com/m.tgz"));
         assert_eq!(o.mongod_bin.as_deref(), Some("/usr/bin/mongod".as_ref()));
-        assert_eq!(o.logger.as_ref().map(Logger::level), Some(LogLevel::Silent));
-        assert_eq!(o.log_level, LogLevel::Warn);
         assert_eq!(o.startup_timeout, Duration::from_secs(5));
         assert_eq!(o.download_timeout, Duration::from_secs(50));
         assert!(o.auth);

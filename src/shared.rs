@@ -8,12 +8,16 @@ use std::thread;
 use crate::error::{Error, Result};
 use crate::options::{self, Options};
 use crate::server::Server;
+use crate::trace::TARGET;
+#[cfg(feature = "tokio")]
+use crate::trace::with_dispatcher;
+use tracing::warn;
 
 /// The options that define which server is shared, after resolving the
 /// environment variables and defaults they fall back to (see
 /// [`Options::resolve`]): e.g. the default port with
 /// `MEMONGO_MONGOD_PORT=27017` and an explicit `.port(27017)` share a server.
-/// Logging and timeouts do not change the resulting server, so they are not
+/// Timeouts do not change the resulting server, so they are not
 /// part of the key. Port 0 still means "any free port"; the caller that
 /// starts the server picks it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -144,7 +148,7 @@ enum Next {
 
 /// The shared server (or the attempt to start it) for one configuration.
 /// Its lock is only held to decide what to do, never while running user
-/// code (the logger) or blocking.
+/// code (a subscriber) or blocking.
 struct Slot {
     phase: Mutex<Phase>,
 }
@@ -215,7 +219,6 @@ impl Slot {
         }
         let on_panic = OnPanic(self, attempt);
 
-        let logger = opts.get_logger();
         let crashed_pid = crashed.and_then(Server::pid);
         // Stop its watcher and remove its files (if `is_running` has not done
         // so already); the `&'static` reference itself stays valid.
@@ -225,7 +228,7 @@ impl Slot {
         }
         let outcome = start(opts).map(|server| &*Box::leak(Box::new(server)));
         self.finish(attempt, &outcome);
-        // Published: a panic from here on (e.g. in a custom logger) must not
+        // Published: a panic from here on (e.g. in a subscriber) must not
         // overwrite the outcome.
         std::mem::forget(on_panic);
 
@@ -235,10 +238,11 @@ impl Slot {
                 |p| format!("the shared mongod (pid {p})"),
             );
             match &outcome {
-                Ok(_) => logger.warn(format!("{what} exited unexpectedly and was replaced")),
-                Err(e) => logger.warn(format!(
+                Ok(_) => warn!(target: TARGET, "{what} exited unexpectedly and was replaced"),
+                Err(e) => warn!(
+                    target: TARGET,
                     "{what} exited unexpectedly and starting a replacement failed: {e}"
-                )),
+                ),
             }
         }
         outcome
@@ -297,8 +301,8 @@ pub fn shared(version: &str) -> Result<&'static Server> {
 /// Callers passing the same configuration (version, replica set, auth,
 /// port, binary source and cache path, including the environment variables
 /// they default to) share a server; a different configuration gets its own
-/// shared server. The logger and timeouts of the caller that starts a server
-/// are used for it.
+/// shared server. The timeouts of the caller that starts a server are used
+/// for it, and mongod's output goes to that caller's `tracing` subscriber.
 ///
 /// Concurrent callers wait for the in-flight start and all get its result,
 /// error included; a call made after a failure tries again. If mongod exits
@@ -340,10 +344,10 @@ pub async fn shared_with_options_async(opts: Options) -> Result<&'static Server>
             let spawned = thread::Builder::new()
                 .name("memongo-shared".into())
                 // Already off the runtime: start mongod on this very thread.
-                .spawn(move || {
+                .spawn(with_dispatcher(move || {
                     let start = crate::server::start_blocking;
                     slot.run(&running, crashed, opts, start).map(|_| ())
-                });
+                }));
             if let Err(e) = spawned {
                 slot.finish(&attempt, &Err(e.into()));
             }
@@ -355,7 +359,6 @@ pub async fn shared_with_options_async(opts: Options) -> Result<&'static Server>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::LogLevel;
     use std::time::Duration;
 
     fn key_with(env: &[(&str, &str)], o: &Options) -> Key {
@@ -421,11 +424,10 @@ mod tests {
     }
 
     #[test]
-    fn key_ignores_logging_and_timeouts() {
+    fn key_ignores_timeouts() {
         let a = Options::new("8.0.4").replica_set(true).mongod_bin("/m");
         let b = a
             .clone()
-            .log_level(LogLevel::Silent)
             .startup_timeout(Duration::from_secs(99))
             .download_timeout(Duration::from_secs(99));
         let key = |o: &Options| key_with(&[], o);
