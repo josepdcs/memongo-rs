@@ -27,6 +27,8 @@ pub(crate) struct Fixture {
     collection: String,
     file: PathBuf,
     documents: Vec<Document>,
+    /// The encoded size of each document.
+    sizes: Vec<usize>,
 }
 
 fn error(path: &Path, message: impl std::fmt::Display) -> Error {
@@ -104,8 +106,17 @@ fn read_collections(database: &str, dir: &Path) -> Result<Vec<Fixture>> {
         let Some(collection) = collection_name(&file) else {
             continue;
         };
-        let bytes = fs::read(&file).map_err(|e| error(&file, e))?;
         let is_bson = file.extension().is_some_and(|e| e == "bson");
+        let collection = match is_bson {
+            true => dumped_collection_name(&file)?,
+            false => None,
+        }
+        .unwrap_or_else(|| collection.to_string());
+        // The metadata may name one even if the file name does not.
+        if collection.starts_with("system.") {
+            continue;
+        }
+        let bytes = fs::read(&file).map_err(|e| error(&file, e))?;
         let documents = if is_bson {
             parse_bson(&bytes)
         } else {
@@ -113,6 +124,7 @@ fn read_collections(database: &str, dir: &Path) -> Result<Vec<Fixture>> {
         }
         .map_err(|message| error(&file, message))?;
         // Found now rather than after inserting part of the data.
+        let mut sizes = Vec::with_capacity(documents.len());
         for (i, document) in documents.iter().enumerate() {
             let at = |message| error(&file, format!("document #{}: {message}", i + 1));
             // E.g. a NUL in a field name.
@@ -120,16 +132,13 @@ fn read_collections(database: &str, dir: &Path) -> Result<Vec<Fixture>> {
             if size > MAX_DOCUMENT_BYTES {
                 return Err(at(format!("{size} bytes, over MongoDB's 16 MiB limit")));
             }
+            sizes.push(size);
         }
-        let collection = match is_bson {
-            true => dumped_collection_name(&file)?,
-            false => None,
-        }
-        .unwrap_or_else(|| collection.to_string());
         fixtures.push(Fixture {
             database: database.to_string(),
             collection,
             documents,
+            sizes,
             file,
         });
     }
@@ -223,6 +232,7 @@ fn insert(
         collection,
         file,
         documents,
+        sizes,
     } = fixture;
     let mut run = |command| {
         connection.set_deadline(deadline());
@@ -241,7 +251,7 @@ fn insert(
     }
     let mut start = 0;
     while start < documents.len() {
-        let batch = &documents[start..start + batch_len(&documents[start..])];
+        let batch = &documents[start..start + batch_len(&sizes[start..])];
         let reply = run(doc! { "insert": collection, "documents": batch.to_vec() })?;
         if let Ok(errors) = reply.get_array("writeErrors")
             && let Some(first) = errors.first().and_then(Bson::as_document)
@@ -276,14 +286,15 @@ fn check_write_concern(file: &Path, reply: &Document) -> Result<()> {
     }
 }
 
-/// How many of `documents` go into the next `insert`: at least one.
-fn batch_len(documents: &[Document]) -> usize {
+/// How many of the documents with these `sizes` go into the next `insert`: at
+/// least one.
+fn batch_len(sizes: &[usize]) -> usize {
     let mut bytes = 0;
-    let fitting = documents
+    let fitting = sizes
         .iter()
         .take(BATCH_DOCUMENTS)
-        .take_while(|d| {
-            bytes += bson::to_vec(d).map_or(0, |v| v.len());
+        .take_while(|&&size| {
+            bytes += size;
             bytes <= BATCH_BYTES
         })
         .count();
@@ -408,6 +419,12 @@ mod tests {
         );
         write(dir.path(), "db/old.bson", &dump);
         write(dir.path(), "db/old.metadata.json", br#"{"indexes": []}"#);
+        write(dir.path(), "db/system%2Eviews.bson", b"not read");
+        write(
+            dir.path(),
+            "db/system%2Eviews.metadata.json",
+            br#"{"collectionName": "system.views"}"#,
+        );
         let names: Vec<String> = read_databases(dir.path())
             .unwrap()
             .into_iter()
