@@ -75,7 +75,7 @@
 )]
 //!
 //! ```toml
-//! memongo = { version = "0.4", features = ["tokio"] }
+//! memongo = { version = "0.5", features = ["tokio"] }
 //! ```
 //!
 //! Only Linux and macOS are supported.
@@ -83,10 +83,12 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod error;
+mod fixtures;
 pub mod mongobin;
 mod monitor;
 mod options;
 mod random;
+mod scram;
 mod server;
 mod shared;
 mod trace;

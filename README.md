@@ -24,11 +24,11 @@ This crate is a Rust port of [tryvium-travels/memongo](https://github.com/tryviu
 
 ```toml
 [dev-dependencies]
-memongo = "0.4"
+memongo = "0.5"
 mongodb = { version = "3", features = ["sync"] }
 ```
 
-The API is **synchronous**, but it can be called from async tests too (e.g. `#[tokio::test]`): the blocking work runs on a dedicated thread. Enable the `tokio` feature for an `.await`-able API that does not block the runtime (see [Async tests](#async-tests)). The minimum supported Rust version is **1.94.1** (required by the `mongodb` driver).
+The API is **synchronous**, but it can be called from async tests too (e.g. `#[tokio::test]`): the blocking work runs on a dedicated thread. Enable the `tokio` feature for an `.await`-able API that does not block the runtime (see [Async tests](#async-tests)). The minimum supported Rust version is **1.94.1**. memongo does not depend on the `mongodb` driver: add it, as above, to talk to the server from your tests.
 
 | Feature | Default | Adds |
 | --- | --- | --- |
@@ -64,6 +64,10 @@ cargo run --example basic                    # start, insert, read back
 cargo run --example options                  # replica set + tracing logs
 cargo run --example shared                   # one server shared by several tests
 cargo run --example async --features tokio   # async API + async driver
+cargo run --example fixtures                 # load test data from JSON files
+cargo run --example auth                     # root user + extra mongod arguments
+cargo run --example mirror                   # download through a mirror
+cargo run --example shutdown                 # explicit graceful stop
 ```
 
 ## Usage
@@ -89,6 +93,7 @@ The returned `Server` exposes:
 | `credentials()` | `(username, password)` of the root user created with `Options::root_user`, if any. |
 | `uri_with_credentials()` | `uri()` with the root user's credentials and `authSource=admin` (same as `uri()` without one). |
 | `version()` | The exact MongoDB version running (e.g. `Some("8.0.40")` when `"8.0"` was requested). |
+| `load_fixtures(database, dir)` | Inserts the test data of a directory into `database` (see [Fixtures](#fixtures)). |
 | `replica_set()` | `Some("rs0")` when started with `Options::replica_set(true)`. |
 | `is_running()` | Whether mongod is still running (`false` after `stop()` or if it crashed). |
 | `pid()` | Process id of `mongod` (`None` once stopped). |
@@ -139,6 +144,36 @@ fn a_test() -> Result<(), Box<dyn std::error::Error>> {
 - The server is never dropped: when the test process exits, a watcher process stops mongod (`SIGTERM`, then `SIGKILL` after the `shutdown_timeout` of the caller that started it) and removes its data.
 - With `cargo test`, the tests of each test binary share a server; with `cargo nextest`, every test runs in its own process and gets its own.
 
+### Fixtures
+
+Load test data from files instead of inserting it by hand: one file per collection, named after it.
+
+```text
+tests/fixtures/
+└── shop/                 # database
+    ├── items.json        # collection
+    └── customers.bson
+```
+
+```rust
+// Every database directory, as part of startup:
+let server = memongo::Options::new("8.0")
+    .fixtures("tests/fixtures")
+    .start()?;
+
+// Or one directory into any database, e.g. per test on a shared server:
+let server = memongo::shared("8.0")?;
+let database = memongo::random_database();
+server.load_fixtures(&database, "tests/fixtures/shop")?;
+```
+
+- `.json` files hold [Extended JSON](https://www.mongodb.com/docs/manual/reference/mongodb-extended-json/) (`{"$oid": "..."}`, `{"$date": "..."}`, ...): an array of documents, or one document after another, as `mongoexport` writes them.
+- `.bson` files are those of a `mongodump` directory, loaded into the collection their metadata file names. Indexes are not restored and `--oplog` is not replayed; archives (`--archive`) and gzip are not supported.
+- Other files and `system.*` collections are ignored.
+- Errors (`Error::Fixture`) name the file and the line or document.
+- With authentication, fixtures need `root_user`.
+- Relative paths are resolved against the current directory, the package root under `cargo test`.
+
 ### Options
 
 `Options` is configured with a builder: start from `Options::new(version)` (or `Options::default()`), chain the setters you need and call `.start()`.
@@ -165,6 +200,8 @@ let server = Options::new("8.0.4")
 | --- | --- |
 | `new(version)` / `mongo_version(version)` | Version to download if neither `download_url` nor `mongod_bin` is set: exact (`"8.0.4"`), a series (`"8.0"`, `"8"`) or `"latest"` (see [Versions](#versions)). Also used to pick the storage engine; when empty or partial with a local binary, it is detected by running `mongod --version`. |
 | `download_url(url)` | Download `mongod` from this URL instead of the auto-detected one. |
+| `download_mirror(base_url)` | Replace `https://fastdl.mongodb.org` in the auto-detected URL (see [Download mirrors and proxies](#download-mirrors-and-proxies)). |
+| `fixtures(dir)` | Load `<database>/<collection>.json` or `.bson` files on startup (see [Fixtures](#fixtures)). |
 | `mongod_bin(path)` | Use this local binary; nothing is downloaded. |
 | `cache_path(path)` | Where downloaded binaries are cached. |
 | `replica_set(bool)` | Run as a single-node replica set (`rs0`); startup waits until it is a writable primary. Needed for transactions and change streams. |
@@ -239,7 +276,7 @@ The synchronous API works in async tests, but blocks the calling thread while mo
 
 ```toml
 [dev-dependencies]
-memongo = { version = "0.4", features = ["tokio"] }
+memongo = { version = "0.5", features = ["tokio"] }
 ```
 
 ```rust
@@ -266,9 +303,22 @@ let server = Options::default()
     .start()?;
 ```
 
+### Download mirrors and proxies
+
+Where `fastdl.mongodb.org` is blocked, point memongo at a mirror (Artifactory, Nexus, ...). The platform is still auto-detected: its path (`/linux/mongodb-linux-...tgz`) is appended to the mirror's URL, and the `.sha256` checksum is looked up there too.
+
+```sh
+export MEMONGO_DOWNLOAD_MIRROR=https://repo.example.com/mongodb
+```
+
+- `download_url` and `MEMONGO_DOWNLOAD_URL` are used as they are.
+- Partial versions pick the newest release that is cached or that the mirror serves, but still need the catalog at `downloads.mongodb.org`; use an exact version where that is blocked.
+- A missing checksum is reported with a warning. Credentials written in the URL show up in logs.
+- `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` are honoured.
+
 ### Error handling
 
-All fallible functions return `memongo::Result<T>` with `memongo::Error`, e.g. `MissingVersion`, `UnsupportedSystem`, `UnsupportedMongoVersion`, `Download`, `Startup`, `StartupTimeout`, `Replica`, `CreateUser` and `Io`. `Startup` errors include mongod's last output lines. The enum is `#[non_exhaustive]`.
+All fallible functions return `memongo::Result<T>` with `memongo::Error`, e.g. `MissingVersion`, `UnsupportedSystem`, `UnsupportedMongoVersion`, `Download`, `Startup`, `StartupTimeout`, `Replica`, `CreateUser`, `Fixture` and `Io`. `Startup` errors include mongod's last output lines. The enum is `#[non_exhaustive]`.
 
 ## Environment variables
 
@@ -276,6 +326,8 @@ All fallible functions return `memongo::Result<T>` with `memongo::Error`, e.g. `
 | --- | --- |
 | `MEMONGO_MONGOD_BIN` | Use this `mongod` binary instead of downloading one. |
 | `MEMONGO_DOWNLOAD_URL` | Download `mongod` from this URL. |
+| `MEMONGO_DOWNLOAD_MIRROR` | Base URL replacing `https://fastdl.mongodb.org` (when `Options::download_mirror` is not set). |
+| `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` | Standard proxy settings, honoured by downloads. |
 | `MEMONGO_CACHE_PATH` | Cache directory for downloaded binaries. |
 | `MEMONGO_MONGOD_PORT` | Port to run on (when `Options::port` is `0`). |
 | `XDG_CACHE_HOME` | Fallback cache location (`$XDG_CACHE_HOME/memongo`); otherwise `~/.cache/memongo` (`~/Library/Caches/memongo` on macOS). The cache also holds the catalog indexes used to resolve partial versions. |

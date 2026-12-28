@@ -1,6 +1,6 @@
-//! The few commands memongo runs on a new mongod (to initiate a replica set
-//! and create the root user), sent as `OP_MSG` so that no driver is needed.
-//! They are unauthenticated: the localhost exception allows them.
+//! The few commands memongo runs on mongod (to initiate a replica set, create
+//! the root user and load fixtures), sent as `OP_MSG` so that no driver is
+//! needed. Before the root user exists, the localhost exception allows them.
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -85,6 +85,10 @@ impl Connection {
         }
     }
 
+    pub(crate) fn set_deadline(&mut self, deadline: Instant) {
+        self.deadline = deadline;
+    }
+
     /// Runs `command` on database `db` and returns mongod's reply.
     pub(crate) fn run(
         &mut self,
@@ -150,7 +154,7 @@ fn remaining(deadline: Instant) -> Result<Duration, CommandError> {
     }
 }
 
-fn invalid(message: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+pub(crate) fn invalid(message: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 

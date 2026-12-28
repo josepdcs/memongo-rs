@@ -120,6 +120,14 @@ pub struct Options {
     /// [`Server::credentials`](crate::Server::credentials) or connect with
     /// [`Server::uri_with_credentials`](crate::Server::uri_with_credentials).
     pub root_user: Option<(String, String)>,
+    /// Directory of test data loaded before the server is returned, laid out
+    /// as `<database>/<collection>.json` (or `.bson`); see
+    /// [`Server::load_fixtures`](crate::Server::load_fixtures) for the file
+    /// formats. A relative path is resolved against the current directory
+    /// (the package root under `cargo test`). Loading does not count towards
+    /// `startup_timeout`. With [`auth`](Self::auth), it needs
+    /// [`root_user`](Self::root_user).
+    pub fixtures: Option<PathBuf>,
 }
 
 /// Like the derived one, but without the root password: options are logged.
@@ -141,6 +149,7 @@ impl fmt::Debug for Options {
             extra_args,
             storage_engine,
             root_user,
+            fixtures,
         } = self;
         f.debug_struct("Options")
             .field("replica_set", replica_set)
@@ -156,6 +165,7 @@ impl fmt::Debug for Options {
             .field("auth", auth)
             .field("extra_args", extra_args)
             .field("storage_engine", storage_engine)
+            .field("fixtures", fixtures)
             .field(
                 "root_user",
                 &root_user.as_ref().map(|(user, _)| (user, Redacted)),
@@ -322,6 +332,12 @@ impl Options {
     pub fn root_user(mut self, username: impl Into<String>, password: impl Into<String>) -> Self {
         self.root_user = Some((username.into(), password.into()));
         self.auth = true;
+        self
+    }
+
+    /// Sets [`fixtures`](Self::fixtures).
+    pub fn fixtures(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.fixtures = Some(dir.into());
         self
     }
 

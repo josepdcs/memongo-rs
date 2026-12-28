@@ -1140,13 +1140,16 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "memongo"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
+ "base64 0.22.1",
  "bson",
  "flate2",
  "hex",
+ "hmac",
  "log",
  "mongodb",
+ "pbkdf2",
  "rand 0.10.5",
  "regex",
  "reqwest",
@@ -1154,6 +1157,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "stringprep",
  "tar",
  "tempfile",
  "thiserror",
@@ -1352,6 +1356,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "112d82ceb8c5bf524d9af484d4e4970c9fd5a0cc15ba14ad93dccd28873b0629"
 dependencies = [
  "digest",
+ "hmac",
 ]
 
 [[package]]

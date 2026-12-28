@@ -1,6 +1,6 @@
 [package]
 name = "memongo"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.94.1"
 description = "Spin up a real, ephemeral MongoDB server for tests: downloads, caches, starts and cleans up mongod automatically"
@@ -10,12 +10,15 @@ documentation = "https://docs.rs/memongo"
 readme = "README.md"
 keywords = ["mongodb", "testing", "mongod", "test", "database"]
 categories = ["development-tools::testing", "database"]
-include = ["src/**/*.rs", "examples/**/*.rs", "tests/**/*.rs", "Cargo.toml", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "CHANGELOG.md"]
+include = ["src/**/*.rs", "examples/**/*.rs", "examples/fixtures/**/*.json", "tests/**/*.rs", "Cargo.toml", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "CHANGELOG.md"]
 
 [dependencies]
+base64 = "0.22.1"
 bson = "2.15.0"
 flate2 = "1.1.11"
 hex = "0.4.3"
+hmac = "0.13.0"
+pbkdf2 = { version = "0.13.0", default-features = false, features = ["hmac"] }
 rand = "0.10.5"
 regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "rustls"] }
@@ -23,6 +26,7 @@ rustix = { version = "1.1.6", features = ["process"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
+stringprep = "0.1.5"
 tar = "0.4.47"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
