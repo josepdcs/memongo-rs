@@ -9,8 +9,7 @@ use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use mongodb::bson::doc;
-use mongodb::options::ClientOptions;
+use bson::doc;
 use regex::Regex;
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process, waitid};
 use tracing::field::Empty;
@@ -21,6 +20,7 @@ use crate::monitor;
 use crate::options::{Options, Redacted};
 use crate::random::random_database;
 use crate::trace::{MONGOD_TARGET, TARGET, with_dispatcher};
+use crate::wire::{CommandError, Connection};
 
 const REPLICA_SET_NAME: &str = "rs0";
 const PORT_ATTEMPTS: usize = 3;
@@ -414,12 +414,12 @@ fn launch(opts: &Options, bin_path: &Path, deadline: Instant) -> Result<Server> 
     );
 
     if opts.replica_set {
-        init_replica_set_within(server.port, deadline)?;
+        init_replica_set(server.port, deadline)?;
         server.replica_set = Some(REPLICA_SET_NAME.into());
         debug!(target: TARGET, "Started mongo replica");
     }
     if let Some((user, password)) = &opts.root_user {
-        create_root_user_within(server.port, user, password, deadline)?;
+        create_root_user(server.port, user, password, deadline)?;
         server.credentials = Some(Credentials(user.clone(), password.clone()));
         debug!(target: TARGET, "Created root user");
     }
@@ -437,118 +437,65 @@ fn write_keyfile(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Creates the root user through the localhost exception, on a helper thread
-/// so that `deadline` is enforced (see [`init_replica_set_within`]).
-fn create_root_user_within(port: u16, user: &str, password: &str, deadline: Instant) -> Result<()> {
-    let (tx, rx) = mpsc::channel();
-    let (user, password) = (user.to_owned(), password.to_owned());
-    spawn_named("memongo-root-user", move || {
-        let _ = tx.send(create_root_user(port, &user, &password, deadline));
-    });
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    match rx.recv_timeout(remaining) {
-        Ok(r) => r,
-        Err(_) => {
-            warn!(target: TARGET, "timed out creating the root user");
-            Err(Error::StartupTimeout)
-        }
-    }
-}
-
+/// Creates the root user through the localhost exception, giving up at
+/// `deadline`.
 fn create_root_user(port: u16, user: &str, password: &str, deadline: Instant) -> Result<()> {
-    let fail = |what: &str, e: mongodb::error::Error| Error::CreateUser(format!("{what}: {e}"));
-    let remaining = deadline
-        .saturating_duration_since(Instant::now())
-        .max(Duration::from_millis(1));
-    let mut client_opts =
-        ClientOptions::parse(format!("mongodb://localhost:{port}/?directConnection=true"))
-            .run()
-            .map_err(|e| fail("parsing the connection string", e))?;
-    client_opts.server_selection_timeout = Some(remaining);
-    client_opts.connect_timeout = Some(remaining);
-    let client = mongodb::sync::Client::with_options(client_opts)
-        .map_err(|e| fail("connecting to localhost database", e))?;
-    client
-        .database("admin")
-        .run_command(doc! {
-            "createUser": user,
-            "pwd": password,
-            "roles": [{ "role": "root", "db": "admin" }],
-        })
-        .run()
+    let fail = |what: &str, e: CommandError| match e {
+        CommandError::Timeout => {
+            warn!(target: TARGET, "timed out creating the root user");
+            Error::StartupTimeout
+        }
+        e => Error::CreateUser(format!("{what}: {e}")),
+    };
+    Connection::open(port, deadline)
+        .map_err(|e| fail("connecting to localhost database", e))?
+        .run(
+            "admin",
+            doc! {
+                "createUser": user,
+                "pwd": password,
+                "roles": [{ "role": "root", "db": "admin" }],
+            },
+        )
         .map_err(|e| fail("running createUser", e))?;
     Ok(())
-}
-
-/// Runs [`init_replica_set`] on a helper thread so that `deadline` is
-/// enforced even if mongod stops responding mid-command. On timeout the
-/// caller drops the `Server`, killing mongod, which unblocks the helper.
-fn init_replica_set_within(port: u16, deadline: Instant) -> Result<()> {
-    let (tx, rx) = mpsc::channel();
-    let span = Span::current();
-    spawn_named("memongo-replica", move || {
-        let _ = tx.send(span.in_scope(|| init_replica_set(port, deadline)));
-    });
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    match rx.recv_timeout(remaining) {
-        Ok(r) => r,
-        Err(_) => {
-            warn!(target: TARGET, "timed out initiating the replica set");
-            Err(Error::StartupTimeout)
-        }
-    }
 }
 
 /// Initiates a single-node replica set and waits until the node is a
 /// writable primary, giving up at `deadline`.
 fn init_replica_set(port: u16, deadline: Instant) -> Result<()> {
-    let fail = |what: &str, e: mongodb::error::Error| {
+    let fail = |what: &str, e: CommandError| {
         warn!(target: TARGET, "error while {what}: {e}");
-        Error::Replica(format!("{what}: {e}"))
-    };
-    let remaining = || {
-        let r = deadline.saturating_duration_since(Instant::now());
-        if r.is_zero() {
-            Err(Error::StartupTimeout)
-        } else {
-            Ok(r)
+        match e {
+            CommandError::Timeout => Error::StartupTimeout,
+            e => Error::Replica(format!("{what}: {e}")),
         }
     };
-
-    let mut client_opts =
-        ClientOptions::parse(format!("mongodb://localhost:{port}/?directConnection=true"))
-            .run()
-            .map_err(|e| fail("parsing the connection string", e))?;
-    // Bound server selection and connecting by the remaining budget.
-    client_opts.server_selection_timeout = Some(remaining()?);
-    client_opts.connect_timeout = Some(remaining()?);
-    let client = mongodb::sync::Client::with_options(client_opts)
-        .map_err(|e| fail("connecting to localhost database", e))?;
-    let admin = client.database("admin");
-
-    remaining()?;
+    let connect = || {
+        Connection::open(port, deadline).map_err(|e| fail("connecting to localhost database", e))
+    };
+    let mut admin = connect()?;
     admin
-        .run_command(doc! { "ping": 1 })
-        .run()
+        .run("admin", doc! { "ping": 1 })
         .map_err(|e| fail("pinging localhost database", e))?;
     // Name the member `localhost` explicitly: mongod would otherwise use the
     // machine's hostname, which may not resolve or may point at an address
     // mongod is not bound to, breaking replica set discovery in clients.
-    remaining()?;
+    let config = doc! {
+        "_id": REPLICA_SET_NAME,
+        "members": [{ "_id": 0, "host": format!("localhost:{port}") }],
+    };
     admin
-        .run_command(doc! { "replSetInitiate": {
-            "_id": REPLICA_SET_NAME,
-            "members": [{ "_id": 0, "host": format!("localhost:{port}") }],
-        }})
-        .run()
+        .run("admin", doc! { "replSetInitiate": config })
         .map_err(|e| fail("initiating replica set", e))?;
 
     loop {
-        remaining()?;
-        if is_writable_primary(&admin)
-            .map_err(|e| fail("waiting for the replica set primary", e))?
-        {
-            return Ok(());
+        match is_writable_primary(&mut admin) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            // mongod 4.0 may close connections when its state changes.
+            Err(CommandError::Io(_)) => admin = connect()?,
+            Err(e) => return Err(fail("waiting for the replica set primary", e)),
         }
         thread::sleep(Duration::from_millis(50));
     }
@@ -556,22 +503,18 @@ fn init_replica_set(port: u16, deadline: Instant) -> Result<()> {
 
 /// Uses `hello`, falling back to the legacy `isMaster` on servers that lack
 /// it (e.g. 4.4.0 and 4.4.1; `hello` was backported only to later patches).
-fn is_writable_primary(admin: &mongodb::sync::Database) -> mongodb::error::Result<bool> {
+fn is_writable_primary(admin: &mut Connection) -> std::result::Result<bool, CommandError> {
     const COMMAND_NOT_FOUND: i32 = 59;
-    match admin.run_command(doc! { "hello": 1 }).run() {
+    match admin.run("admin", doc! { "hello": 1 }) {
         Ok(reply) => Ok(reply.get_bool("isWritablePrimary").unwrap_or(false)),
-        Err(e) if command_error_code(&e) == Some(COMMAND_NOT_FOUND) => {
-            let reply = admin.run_command(doc! { "isMaster": 1 }).run()?;
+        Err(CommandError::Server {
+            code: COMMAND_NOT_FOUND,
+            ..
+        }) => {
+            let reply = admin.run("admin", doc! { "isMaster": 1 })?;
             Ok(reply.get_bool("ismaster").unwrap_or(false))
         }
         Err(e) => Err(e),
-    }
-}
-
-fn command_error_code(e: &mongodb::error::Error) -> Option<i32> {
-    match e.kind.as_ref() {
-        mongodb::error::ErrorKind::Command(c) => Some(c.code),
-        _ => None,
     }
 }
 
@@ -957,6 +900,40 @@ mod tests {
         assert!(classify("something unrelated").is_none());
     }
 
+    #[test]
+    fn initiates_a_replica_set_falling_back_to_is_master() {
+        // Like MongoDB 4.4.0: no `hello`, and primary only after a while.
+        let polls = std::sync::atomic::AtomicUsize::new(0);
+        let (port, received) = crate::wire::tests::fake_server(move |c| {
+            Some(if c.contains_key("hello") {
+                doc! { "ok": 0.0, "code": 59, "errmsg": "no such command" }
+            } else if c.contains_key("isMaster") {
+                let n = polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                doc! { "ok": 1.0, "ismaster": n > 0 }
+            } else {
+                doc! { "ok": 1.0 }
+            })
+        });
+        init_replica_set(port, Instant::now() + Duration::from_secs(5)).unwrap();
+        let commands: Vec<String> = received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c.keys().next().cloned())
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                "ping",
+                "replSetInitiate",
+                "hello",
+                "isMaster",
+                "hello",
+                "isMaster"
+            ]
+        );
+    }
+
     #[cfg(unix)]
     mod with_fake_mongod {
         use super::super::*;
@@ -1097,7 +1074,7 @@ mod tests {
             let mut s = start_with_options(opts(bin)).unwrap();
             let (user, password) = ("u%41 +&ñ", "p%40ss%!$'()*,;=?#[]@:/");
             s.credentials = Some(Credentials(user.into(), password.into()));
-            let parsed = ClientOptions::parse(s.uri_with_credentials())
+            let parsed = mongodb::options::ClientOptions::parse(s.uri_with_credentials())
                 .run()
                 .unwrap()
                 .credential
