@@ -59,6 +59,20 @@ pub struct Options {
     /// auto-detected one (also `MEMONGO_DOWNLOAD_URL`).
     pub download_url: Option<String>,
 
+    /// Base URL replacing `https://fastdl.mongodb.org` in auto-detected
+    /// download URLs (also `MEMONGO_DOWNLOAD_MIRROR`), e.g. an Artifactory or
+    /// Nexus proxy: the platform path (`/linux/mongodb-linux-...tgz`) is
+    /// appended to it, and the `.sha256` checksum is looked up there too.
+    /// Ignored when `download_url`, `MEMONGO_DOWNLOAD_URL` or a local binary
+    /// is used.
+    ///
+    /// Partial versions (`"8.0"`, `"latest"`) still need MongoDB's catalog at
+    /// `downloads.mongodb.org`; use an exact version where it is blocked.
+    ///
+    /// Downloads also honour the standard `HTTPS_PROXY`, `HTTP_PROXY` and
+    /// `NO_PROXY` variables.
+    pub download_mirror: Option<String>,
+
     /// If given, this binary is run instead of downloading one (also
     /// `MEMONGO_MONGOD_BIN`).
     pub mongod_bin: Option<PathBuf>,
@@ -117,6 +131,7 @@ impl fmt::Debug for Options {
             cache_path,
             mongo_version,
             download_url,
+            download_mirror,
             mongod_bin,
             startup_timeout,
             download_timeout,
@@ -132,6 +147,7 @@ impl fmt::Debug for Options {
             .field("cache_path", cache_path)
             .field("mongo_version", mongo_version)
             .field("download_url", download_url)
+            .field("download_mirror", download_mirror)
             .field("mongod_bin", mongod_bin)
             .field("startup_timeout", startup_timeout)
             .field("download_timeout", download_timeout)
@@ -249,6 +265,12 @@ impl Options {
         self
     }
 
+    /// Sets [`download_mirror`](Self::download_mirror).
+    pub fn download_mirror(mut self, base_url: impl Into<String>) -> Self {
+        self.download_mirror = Some(base_url.into());
+        self
+    }
+
     /// Sets [`mongod_bin`](Self::mongod_bin).
     pub fn mongod_bin(mut self, path: impl Into<PathBuf>) -> Self {
         self.mongod_bin = Some(path.into());
@@ -344,6 +366,12 @@ impl Options {
                 self.cache_path = Some(default_cache_path(env));
             }
 
+            self.download_mirror = self
+                .download_mirror
+                .take()
+                .filter(|m| !m.is_empty())
+                .or_else(|| env("MEMONGO_DOWNLOAD_MIRROR"));
+
             self.download_url = match self.download_url.take().filter(|u| !u.is_empty()) {
                 Some(url) => Some(url),
                 None => match env("MEMONGO_DOWNLOAD_URL") {
@@ -357,12 +385,22 @@ impl Options {
                                 t if t.is_zero() => mongobin::DEFAULT_DOWNLOAD_TIMEOUT,
                                 t => t,
                             };
-                            self.mongo_version =
-                                catalog::resolve_version(&self.mongo_version, cache, timeout)?;
-                            Some(derived_download_url(&self.mongo_version)?)
+                            self.mongo_version = catalog::resolve_version(
+                                &self.mongo_version,
+                                cache,
+                                timeout,
+                                self.download_mirror.as_deref(),
+                            )?;
+                            Some(derived_download_url(
+                                &self.mongo_version,
+                                self.download_mirror.as_deref(),
+                            )?)
                         }
                     },
-                    None => Some(derived_download_url(&self.mongo_version)?),
+                    None => Some(derived_download_url(
+                        &self.mongo_version,
+                        self.download_mirror.as_deref(),
+                    )?),
                 },
             };
         }
@@ -405,24 +443,25 @@ fn default_cache_path(env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
     }
 }
 
-/// The download URL for `version` on this host, cached: deriving it reads
-/// `/etc/os-release`, which does not change while the process runs, and
-/// shared-server lookups resolve it on every call.
-fn derived_download_url(version: &str) -> Result<String> {
+/// The download URL for `version` on this host, on `mirror` if given.
+/// Deriving it reads `/etc/os-release`, which does not change while the
+/// process runs, and shared-server lookups resolve it on every call, so the
+/// upstream URL is cached.
+fn derived_download_url(version: &str, mirror: Option<&str>) -> Result<String> {
     static CACHE: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
     if let Some(url) = CACHE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .get(version)
     {
-        return Ok(url.clone());
+        return Ok(mongobin::mirrored(url.clone(), mirror));
     }
     let url = mongobin::make_download_spec(version)?.download_url();
     CACHE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .insert(version.to_string(), url.clone());
-    Ok(url)
+    Ok(mongobin::mirrored(url, mirror))
 }
 
 pub(crate) fn get_free_port() -> std::io::Result<u16> {
@@ -513,6 +552,39 @@ mod tests {
         }
         let mut o = Options::default().download_url("").cache_path("/tmp/cache");
         assert!(matches!(o.fill_defaults(), Err(Error::MissingVersion)));
+    }
+
+    #[test]
+    fn mirror_applies_to_derived_urls_only() {
+        let url = |o: Options, vars: &[(&str, &str)]| {
+            let mut o = o.cache_path("/tmp/c");
+            let env = |name: &str| {
+                vars.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| v.to_string())
+            };
+            o.resolve(&env, Versions::Resolve).unwrap();
+            o.download_url.unwrap()
+        };
+        let upstream = url(Options::new("8.0.4"), &[]);
+        let path = upstream.strip_prefix("https://fastdl.mongodb.org").unwrap();
+        let env_mirror = [("MEMONGO_DOWNLOAD_MIRROR", "https://env.example/m")];
+        assert_eq!(
+            url(Options::new("8.0.4"), &env_mirror),
+            format!("https://env.example/m{path}")
+        );
+        // The option wins over the variable.
+        let option = Options::new("8.0.4").download_mirror("https://opt.example");
+        assert_eq!(
+            url(option.clone(), &env_mirror),
+            format!("https://opt.example{path}")
+        );
+        let explicit = "https://example.com/x.tgz";
+        assert_eq!(
+            url(option.clone().download_url(explicit), &env_mirror),
+            explicit
+        );
+        assert_eq!(url(option, &[("MEMONGO_DOWNLOAD_URL", explicit)]), explicit);
     }
 
     #[test]

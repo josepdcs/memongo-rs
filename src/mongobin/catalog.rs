@@ -23,6 +23,7 @@ use reqwest::header::{ETAG, IF_NONE_MATCH};
 use serde::Deserialize;
 
 use super::get_or_download::{DeadlineReader, directory_name_for_url, http_client};
+use super::{DOWNLOAD_BASE_URL, mirrored};
 use crate::error::{Error, Result};
 use crate::trace::TARGET;
 use tracing::{debug, info, warn};
@@ -138,11 +139,16 @@ impl Catalog {
     }
 
     /// The newest release matching `spec` whose `url_for` (the URL memongo
-    /// would download on this host) is listed.
+    /// would download on this host, possibly on a mirror) is listed.
     fn pick(&self, spec: VersionSpec, url_for: &dyn Fn(&str) -> Option<String>) -> Option<Version> {
         self.0.iter().rev().find_map(|(&v, urls)| {
             let url = url_for(&format_version(v))?;
-            (spec.matches(v) && urls.contains(&url)).then_some(v)
+            // The catalog lists upstream URLs: compare the paths only.
+            let listed = urls.iter().any(|u| {
+                u.strip_prefix(DOWNLOAD_BASE_URL)
+                    .is_some_and(|path| url.ends_with(path))
+            });
+            (spec.matches(v) && listed).then_some(v)
         })
     }
 
@@ -191,13 +197,19 @@ impl Catalog {
 /// Resolves `version` to an exact release for this host: exact versions are
 /// returned as is, without any network access; `"x.y"`, `"x"` and
 /// `"latest"` pick the newest matching release whose build for this host
-/// exists. Results are memoized for the life of the process.
+/// exists. With a `mirror`, existence is checked there; the catalog itself
+/// always comes from MongoDB. Results are memoized for the life of the
+/// process.
 pub(crate) fn resolve_version(
     version: &str,
     cache_dir: &Path,
     timeout: Duration,
+    mirror: Option<&str>,
 ) -> Result<String> {
-    let url_for = |v: &str| super::make_download_spec(v).ok().map(|s| s.download_url());
+    let url_for = |v: &str| {
+        let url = super::make_download_spec(v).ok()?.download_url();
+        Some(mirrored(url, mirror))
+    };
     let sources = [CURRENT_CATALOG_URL, FULL_CATALOG_URL];
     resolve_with(version, cache_dir, timeout, &sources, &url_for, &probe)
 }
@@ -885,6 +897,23 @@ mod tests {
 
         let v = resolve_with("4.2", cache.path(), T, &[current, full], &host, &no_probe);
         assert_eq!(v.unwrap(), "4.2.25");
+    }
+
+    #[test]
+    fn a_mirror_is_probed_and_matched_against_the_catalog() {
+        let listed = json(&[("8.0.40", true, &["other"]), ("8.0.5", true, &["u2004"])]);
+        let (source, _) = serve("current", listed);
+        let cache = tempfile::tempdir().unwrap();
+        let mirror = "https://repo.example/mongodb";
+        let url_for = |v: &str| Some(mirrored(url("u2004", v), Some(mirror)));
+        let probed = RefCell::new(Vec::new());
+        let exists = |u: &str, _: Duration| {
+            probed.borrow_mut().push(u.to_string());
+            false
+        };
+        let v = resolve_with("8.0", cache.path(), T, &[&source], &url_for, &exists);
+        assert_eq!(v.unwrap(), "8.0.5");
+        assert_eq!(*probed.borrow(), [url_for("8.0.40").unwrap()]);
     }
 
     #[test]

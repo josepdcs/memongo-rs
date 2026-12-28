@@ -11,7 +11,7 @@ use tempfile::NamedTempFile;
 
 use crate::error::{Error, Result};
 use crate::trace::TARGET;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 /// Default limit for the whole tarball download, used by
 /// [`Options::download_timeout`](crate::Options::download_timeout).
@@ -185,7 +185,8 @@ fn checksum_url(url: &str) -> Option<url::Url> {
 }
 
 /// Fetches the checksum MongoDB publishes next to each tarball. Returns
-/// `None` if it is not available (e.g. a custom download URL).
+/// `None`, with a warning, if it is not available (e.g. a custom download URL
+/// or an incomplete mirror).
 fn fetch_sha256(
     client: &reqwest::blocking::Client,
     url: &str,
@@ -203,9 +204,9 @@ fn fetch_sha256(
         .is_some();
     let hash = ok.then(|| parse_sha256_file(&body)).flatten();
     if hash.is_none() {
-        debug!(
+        warn!(
             target: TARGET,
-            "no checksum available at {sha_url}; skipping verification"
+            "no SHA-256 checksum available at {sha_url}; the download of {url} is not verified"
         );
     }
     hash
@@ -439,6 +440,19 @@ mod tests {
             timeout: Duration::from_secs(60),
         };
         assert_eq!(r.read(&mut [0; 4]).unwrap(), 4);
+    }
+
+    #[test]
+    fn a_mirror_keeps_the_tarball_path_and_serves_the_checksum() {
+        let url = "https://fastdl.mongodb.org/linux/m-8.0.4.tgz".to_string();
+        for mirror in ["https://repo.example/mongo", "https://repo.example/mongo/"] {
+            let tarball = crate::mongobin::mirrored(url.clone(), Some(mirror));
+            assert_eq!(tarball, "https://repo.example/mongo/linux/m-8.0.4.tgz");
+            assert_eq!(
+                checksum_url(&tarball).unwrap().as_str(),
+                "https://repo.example/mongo/linux/m-8.0.4.tgz.sha256"
+            );
+        }
     }
 
     #[test]

@@ -31,6 +31,7 @@ struct Key {
     port: u16,
     cache_path: Option<PathBuf>,
     download_url: Option<String>,
+    download_mirror: Option<String>,
     mongod_bin: Option<PathBuf>,
 }
 
@@ -43,6 +44,11 @@ impl Key {
         let _ = r.resolve(env, options::Versions::Keep);
         // The download source and cache only matter without a local binary.
         let local = r.mongod_bin.is_some();
+        // A download URL already includes the mirror; partial versions have
+        // no URL yet.
+        let mirror = r
+            .download_mirror
+            .filter(|_| !local && r.download_url.is_none());
         Key {
             mongo_version: r.mongo_version,
             replica_set: r.replica_set,
@@ -53,6 +59,7 @@ impl Key {
             port: r.port,
             cache_path: r.cache_path.filter(|_| !local),
             download_url: r.download_url.filter(|_| !local),
+            download_mirror: mirror,
             mongod_bin: r.mongod_bin,
         }
     }
@@ -299,7 +306,8 @@ pub fn shared(version: &str) -> Result<&'static Server> {
 /// Like [`shared`], but accepts options.
 ///
 /// Callers passing the same configuration (version, replica set, auth,
-/// port, binary source and cache path, including the environment variables
+/// port, binary source (including the download mirror) and cache path,
+/// including the environment variables
 /// they default to) share a server; a different configuration gets its own
 /// shared server. The timeouts of the caller that starts a server are used
 /// for it, and mongod's output goes to that caller's `tracing` subscriber.
@@ -487,6 +495,8 @@ mod tests {
         let key = key_with(&[("XDG_CACHE_HOME", "/cache")], &Options::new("8.0"));
         assert_eq!(key.mongo_version, "8.0");
         assert_eq!(key.download_url, None);
+        let mirrored = |m| key_with(&[], &Options::new("8.0").download_mirror(m));
+        assert_ne!(mirrored("https://a.example"), mirrored("https://b.example"));
         assert_ne!(
             key_with(&[], &Options::new("8.0").cache_path("/c")),
             key_with(&[], &Options::new("latest").cache_path("/c"))
