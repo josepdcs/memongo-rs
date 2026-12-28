@@ -4,7 +4,7 @@
 
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -60,10 +60,14 @@ impl Connection {
     /// Connects, retrying until `deadline`.
     pub(crate) fn open(port: u16, deadline: Instant) -> Result<Self, CommandError> {
         loop {
-            // `localhost` may resolve to both `::1` and `127.0.0.1`.
             let mut last = io::Error::from(io::ErrorKind::AddrNotAvailable);
-            for addr in ("localhost", port).to_socket_addrs()? {
-                match TcpStream::connect_timeout(&addr, remaining(deadline)?) {
+            // What `localhost` stands for, without a lookup, which could
+            // outlast the deadline.
+            for ip in [
+                IpAddr::from(Ipv4Addr::LOCALHOST),
+                Ipv6Addr::LOCALHOST.into(),
+            ] {
+                match TcpStream::connect_timeout(&(ip, port).into(), remaining(deadline)?) {
                     Ok(stream) => {
                         return Ok(Connection {
                             stream,
@@ -90,9 +94,7 @@ impl Connection {
         command.insert("$db", db);
         self.request_id += 1;
         let message = encode(self.request_id, 0, &command)?;
-        self.stream
-            .set_write_timeout(Some(remaining(self.deadline)?))?;
-        self.stream.write_all(&message)?;
+        self.write(&message)?;
 
         let mut header = [0; HEADER_LEN];
         self.read(&mut header)?;
@@ -105,6 +107,21 @@ impl Connection {
         let mut body = vec![0; len - HEADER_LEN];
         self.read(&mut body)?;
         check(decode(&body)?)
+    }
+
+    /// `write_all` bounded by the deadline as a whole.
+    fn write(&mut self, mut buf: &[u8]) -> Result<(), CommandError> {
+        while !buf.is_empty() {
+            self.stream
+                .set_write_timeout(Some(remaining(self.deadline)?))?;
+            match self.stream.write(buf) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
+                Ok(n) => buf = &buf[n..],
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
     }
 
     /// `read_exact` bounded by the deadline as a whole.
@@ -240,6 +257,29 @@ pub(crate) mod tests {
         assert_eq!(
             received.lock().unwrap()[0],
             doc! { "ping": 1, "$db": "admin" }
+        );
+    }
+
+    #[test]
+    fn a_slow_reader_cannot_stretch_the_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut chunk = vec![0; 256 * 1024];
+            while stream.read(&mut chunk).is_ok_and(|n| n > 0) {
+                thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let mut c = Connection::open(port, deadline(500)).unwrap();
+        let start = Instant::now();
+        let big = "x".repeat(15_000_000);
+        let err = c.run("admin", doc! { "ping": big }).unwrap_err();
+        assert!(matches!(err, CommandError::Timeout), "{err}");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
         );
     }
 
