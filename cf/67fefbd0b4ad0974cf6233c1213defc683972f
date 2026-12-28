@@ -1,0 +1,27 @@
+.github/workflows/ci.yml
+  s_51dcd4b1809a34::t_d0afbf0a981bac 96-100
+src/fixtures.rs
+  s_51dcd4b1809a34::t_a4bb28e68dc446 51-56,58-60,109-113,208-210,230,236-249,298-299,318-319,335,365-381
+src/server.rs
+  s_51dcd4b1809a34::t_77e349f7c59364 203-205,214-221
+src/shared.rs
+  s_51dcd4b1809a34::t_f9748bb7c361a4 268-279,333,359,398-404
+tests/fixtures.rs
+  s_51dcd4b1809a34::t_9e5b5347342b3f 30-36
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "cf67fefbd0b4ad0974cf6233c1213defc683972f",
+  "prompts": {},
+  "sessions": {
+    "s_51dcd4b1809a34": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "ec802366-ad79-4dae-b7e4-06803b0155c2",
+        "model": "claude-sonnet-5.6"
+      },
+      "human_author": "Josep Damià Carbonell Seguí <josepdcs@ext.inditex.com>"
+    }
+  }
+}
