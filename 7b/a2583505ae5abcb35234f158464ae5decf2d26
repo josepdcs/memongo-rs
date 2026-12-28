@@ -1,0 +1,57 @@
+.github/workflows/ci.yml
+  s_51dcd4b1809a34::t_49b8ac8ecd9182 90-95
+CHANGELOG.md
+  s_51dcd4b1809a34::t_5b9ebdf296493c 9-33,177-178
+Cargo.lock
+  s_51dcd4b1809a34::t_539522b5d5a01c 1143,1145,1149,1152,1160,1359
+Cargo.toml
+  s_51dcd4b1809a34::t_3d25fff339bacc 3,13,16,20-21,29
+README.md
+  s_51dcd4b1809a34::t_677d983936c277 27,31,67-70,96,147-176,203-204,279,306-318,321,329-330
+examples/auth.rs
+  s_51dcd4b1809a34::t_6139c8a7f46a67 1-27
+examples/fixtures.rs
+  s_51dcd4b1809a34::t_65e53432ef82c1 1-35
+examples/mirror.rs
+  s_51dcd4b1809a34::t_befaa33a856155 1-27
+examples/shutdown.rs
+  s_51dcd4b1809a34::t_76affdd2f15d77 1-23
+src/error.rs
+  s_51dcd4b1809a34::t_250734866ff886 57-61,94
+src/fixtures.rs
+  s_51dcd4b1809a34::t_deb6e19f3bbcdf 1-357
+src/lib.rs
+  s_51dcd4b1809a34::t_674dd7da2b1d5c 78,86,91
+src/options.rs
+  s_51dcd4b1809a34::t_fbcfb5a21a3f33 123-130,152,168,338-343
+src/scram.rs
+  s_51dcd4b1809a34::t_d20a157e51181e 1-157
+src/server.rs
+  s_51dcd4b1809a34::t_a5ea34c46869af 19,27,45-46,211-220,262-268,395,603-645
+src/shared.rs
+  s_51dcd4b1809a34::t_8949b1f21d5df1 36,65,311-312
+src/wire.rs
+  s_51dcd4b1809a34::t_e51761476e57a0 1-3,88-91,157
+tests/fixtures.rs
+  s_51dcd4b1809a34::t_3cc844b5cbc151 1-102
+examples/fixtures/shop/customers.json
+  s_51dcd4b1809a34::t_bd63d0fef52a7b 1-2
+examples/fixtures/shop/items.json
+  s_51dcd4b1809a34::t_6a4310f395e77f 1-4
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "7ba2583505ae5abcb35234f158464ae5decf2d26",
+  "prompts": {},
+  "sessions": {
+    "s_51dcd4b1809a34": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "ec802366-ad79-4dae-b7e4-06803b0155c2",
+        "model": "claude-sonnet-5.6"
+      },
+      "human_author": "Josep Damià Carbonell Seguí <josepdcs@ext.inditex.com>"
+    }
+  }
+}
