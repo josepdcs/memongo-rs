@@ -453,6 +453,16 @@ mod tests {
                 "https://repo.example/mongo/linux/m-8.0.4.tgz.sha256"
             );
         }
+        let tarball =
+            crate::mongobin::mirrored(url, Some("https://repo.example/mongo?token=abc#x"));
+        assert_eq!(
+            tarball,
+            "https://repo.example/mongo/linux/m-8.0.4.tgz?token=abc"
+        );
+        assert_eq!(
+            checksum_url(&tarball).unwrap().as_str(),
+            "https://repo.example/mongo/linux/m-8.0.4.tgz.sha256?token=abc"
+        );
     }
 
     #[test]

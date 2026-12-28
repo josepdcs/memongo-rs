@@ -142,11 +142,11 @@ impl Catalog {
     /// would download on this host, possibly on a mirror) is listed.
     fn pick(&self, spec: VersionSpec, url_for: &dyn Fn(&str) -> Option<String>) -> Option<Version> {
         self.0.iter().rev().find_map(|(&v, urls)| {
-            let url = url_for(&format_version(v))?;
+            let url = url::Url::parse(&url_for(&format_version(v))?).ok()?;
             // The catalog lists upstream URLs: compare the paths only.
             let listed = urls.iter().any(|u| {
                 u.strip_prefix(DOWNLOAD_BASE_URL)
-                    .is_some_and(|path| url.ends_with(path))
+                    .is_some_and(|path| url.path().ends_with(path))
             });
             (spec.matches(v) && listed).then_some(v)
         })
@@ -211,21 +211,25 @@ pub(crate) fn resolve_version(
         Some(mirrored(url, mirror))
     };
     let sources = [CURRENT_CATALOG_URL, FULL_CATALOG_URL];
-    resolve_with(version, cache_dir, timeout, &sources, &url_for, &probe)
+    resolve_for_mirror(
+        version, cache_dir, timeout, mirror, &sources, &url_for, &probe,
+    )
 }
 
-/// Resolutions per `(version, cache dir)`. Each entry is locked while it is
-/// being resolved, so concurrent first callers wait for one result instead
-/// of resolving independently (and possibly differently).
-type Resolved = Mutex<HashMap<(String, PathBuf), Arc<Mutex<Option<String>>>>>;
+/// Resolutions per `(version, cache dir, mirror)`. Each entry is locked while
+/// it is being resolved, so concurrent first callers wait for one result
+/// instead of resolving independently (and possibly differently).
+type Resolved = Mutex<HashMap<ResolvedKey, Arc<Mutex<Option<String>>>>>;
+type ResolvedKey = (String, PathBuf, Option<String>);
 static RESOLVED: LazyLock<Resolved> = LazyLock::new(Default::default);
 
 /// [`resolve_version`] with injectable catalog URLs, URL derivation and
 /// existence check, for tests.
-fn resolve_with(
+fn resolve_for_mirror(
     version: &str,
     cache_dir: &Path,
     timeout: Duration,
+    mirror: Option<&str>,
     sources: &[&str],
     url_for: &dyn Fn(&str) -> Option<String>,
     exists: &dyn Fn(&str, Duration) -> bool,
@@ -246,7 +250,11 @@ fn resolve_with(
     let entry = RESOLVED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .entry((version.to_string(), cache_dir.to_path_buf()))
+        .entry((
+            version.to_string(),
+            cache_dir.to_path_buf(),
+            mirror.map(str::to_string),
+        ))
         .or_default()
         .clone();
     let mut memo = entry.lock().unwrap_or_else(PoisonError::into_inner);
@@ -899,12 +907,49 @@ mod tests {
         assert_eq!(v.unwrap(), "4.2.25");
     }
 
+    fn resolve_with(
+        version: &str,
+        cache_dir: &Path,
+        timeout: Duration,
+        sources: &[&str],
+        url_for: &dyn Fn(&str) -> Option<String>,
+        exists: &dyn Fn(&str, Duration) -> bool,
+    ) -> Result<String> {
+        resolve_for_mirror(version, cache_dir, timeout, None, sources, url_for, exists)
+    }
+
+    #[test]
+    fn each_mirror_gets_its_own_resolution() {
+        // Offline, with a different version cached from each mirror.
+        let cache = tempfile::tempdir().unwrap();
+        let resolve = |mirror: &str, cached: &str| {
+            let url_for = |v: &str| Some(mirrored(url("u2004", v), Some(mirror)));
+            let dir = cache
+                .path()
+                .join(directory_name_for_url(&url_for(cached).unwrap()).unwrap());
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("mongod"), "").unwrap();
+            resolve_for_mirror(
+                "8.0",
+                cache.path(),
+                T,
+                Some(mirror),
+                &["http://127.0.0.1:9/current.json"],
+                &url_for,
+                &no_probe,
+            )
+            .unwrap()
+        };
+        assert_eq!(resolve("https://a.example", "8.0.5"), "8.0.5");
+        assert_eq!(resolve("https://b.example", "8.0.4"), "8.0.4");
+    }
+
     #[test]
     fn a_mirror_is_probed_and_matched_against_the_catalog() {
         let listed = json(&[("8.0.40", true, &["other"]), ("8.0.5", true, &["u2004"])]);
         let (source, _) = serve("current", listed);
         let cache = tempfile::tempdir().unwrap();
-        let mirror = "https://repo.example/mongodb";
+        let mirror = "https://repo.example/mongodb?token=abc";
         let url_for = |v: &str| Some(mirrored(url("u2004", v), Some(mirror)));
         let probed = RefCell::new(Vec::new());
         let exists = |u: &str, _: Duration| {
