@@ -16,6 +16,7 @@ use tracing::field::Empty;
 use tracing::{Span, debug, info, info_span, warn};
 
 use crate::error::{Error, Result};
+use crate::fixtures;
 use crate::monitor;
 use crate::options::{Options, Redacted};
 use crate::random::random_database;
@@ -23,6 +24,7 @@ use crate::trace::{MONGOD_TARGET, TARGET, with_dispatcher};
 use crate::wire::{CommandError, Connection};
 
 const REPLICA_SET_NAME: &str = "rs0";
+const AUTH_NEEDS_ROOT_USER: &str = "loading fixtures with auth needs Options::root_user";
 const PORT_ATTEMPTS: usize = 3;
 const STARTUP_OUTPUT_LINES: usize = 20;
 /// Longest grace period between SIGTERM and SIGKILL when a server is dropped.
@@ -40,6 +42,8 @@ pub struct Server {
     replica_set: Option<String>,
     version: Option<String>,
     credentials: Option<Credentials>,
+    /// Whether mongod was started with `--auth`.
+    auth: bool,
     shutdown_timeout: Duration,
 }
 
@@ -204,6 +208,16 @@ pub(crate) fn start_blocking(mut opts: Options) -> Result<Server> {
     }
     info!(target: TARGET, "Starting MongoDB with options {opts:?}");
 
+    // Read before starting anything, so that mistakes are reported early.
+    if opts.fixtures.is_some() && opts.auth && opts.root_user.is_none() {
+        return Err(Error::Fixture(AUTH_NEEDS_ROOT_USER.into()));
+    }
+    let fixtures = opts
+        .fixtures
+        .as_deref()
+        .map(fixtures::read_databases)
+        .transpose()?;
+
     let bin_path = opts.get_or_download_bin_path()?;
     debug!(target: TARGET, "Using binary {}", bin_path.display());
 
@@ -245,7 +259,13 @@ pub(crate) fn start_blocking(mut opts: Options) -> Result<Server> {
                     opts.port
                 );
             }
-            r => return r,
+            r => {
+                let server = r?;
+                if let Some(fixtures) = &fixtures {
+                    fixtures::load(server.port, server.credentials(), fixtures)?;
+                }
+                return Ok(server);
+            }
         }
     }
 }
@@ -372,6 +392,7 @@ fn launch(opts: &Options, bin_path: &Path, deadline: Instant) -> Result<Server> 
         port: opts.port,
         replica_set: None,
         credentials: None,
+        auth: opts.auth || opts.root_user.is_some(),
         shutdown_timeout: opts.shutdown_timeout,
         version: crate::mongobin::catalog::is_exact(&opts.mongo_version)
             .then(|| opts.mongo_version.clone()),
@@ -577,6 +598,49 @@ impl Server {
     /// be detected.
     pub fn version(&self) -> Option<&str> {
         self.version.as_deref()
+    }
+
+    /// Inserts test data into `database`, one collection per
+    /// `<collection>.json` or `<collection>.bson` file of `dir`.
+    ///
+    /// `.json` files hold [Extended JSON]: an array of documents, or one
+    /// document after another, as `mongoexport` writes them. `.bson` files are
+    /// `mongodump`'s; its metadata (and so indexes) is not restored. Other
+    /// files, and `system.*` collections, are ignored. All files are read
+    /// before anything is inserted; inserting over existing `_id`s fails.
+    ///
+    /// Works with [`shared`](crate::shared) servers too: give each test its own
+    /// database.
+    ///
+    /// ```no_run
+    /// # fn main() -> memongo::Result<()> {
+    /// let server = memongo::shared("8.0")?;
+    /// let database = memongo::random_database();
+    /// server.load_fixtures(&database, "tests/fixtures/shop")?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// This call blocks; in async code, consider
+    /// [`Options::fixtures`](crate::Options::fixtures), which loads them as
+    /// part of startup.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Fixture`] if a file cannot be read or parsed, a document is
+    /// rejected, mongod is not running, or it runs with `--auth` and has no
+    /// [`root_user`](crate::Options::root_user).
+    ///
+    /// [Extended JSON]: https://www.mongodb.com/docs/manual/reference/mongodb-extended-json/
+    pub fn load_fixtures(&self, database: &str, dir: impl AsRef<Path>) -> Result<()> {
+        let fixtures = fixtures::read_database(database, dir.as_ref())?;
+        if !self.is_running() {
+            return Err(Error::Fixture("mongod is not running".into()));
+        }
+        if self.auth && self.credentials.is_none() {
+            return Err(Error::Fixture(AUTH_NEEDS_ROOT_USER.into()));
+        }
+        fixtures::load(self.port, self.credentials(), &fixtures)
     }
 
     /// The replica set name (`"rs0"`) if the server runs as a replica set.

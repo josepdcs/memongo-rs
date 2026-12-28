@@ -87,6 +87,12 @@ jobs:
         run: cargo run --example options
       - name: Run shared example (one server for several tests)
         run: cargo run --example shared
+      - name: Run fixtures, auth, mirror and shutdown examples
+        run: |
+          cargo run --example fixtures
+          cargo run --example auth
+          cargo run --example mirror
+          cargo run --example shutdown
       - name: Run async example (tokio feature)
         run: cargo run --example async --features tokio
 

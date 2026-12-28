@@ -6,6 +6,31 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-28
+
+### Added
+
+- **Fixtures**: `Options::fixtures` loads `<database>/<collection>.json`
+  (Extended JSON) or `.bson` (`mongodump`) files on startup, and
+  `Server::load_fixtures` loads one directory into any database. Errors are
+  reported as `Error::Fixture`, with the file and line or document
+  ([#15](https://github.com/josepdcs/memongo-rs/issues/15)).
+- **Download mirrors**: `Options::download_mirror` and
+  `MEMONGO_DOWNLOAD_MIRROR` replace `https://fastdl.mongodb.org`, keeping the
+  auto-detected path. With partial versions, the newest release that is
+  cached or served by the mirror is picked
+  ([#8](https://github.com/josepdcs/memongo-rs/issues/8)).
+- New examples: `fixtures`, `auth`, `mirror` and `shutdown`.
+
+### Changed
+
+- **memongo no longer depends on the `mongodb` driver** (nor enables its
+  `sync` feature): replica sets and the root user are set up with a minimal
+  wire protocol client, so clean builds take about half as long. If your tests
+  use the driver, depend on it directly
+  ([#12](https://github.com/josepdcs/memongo-rs/issues/12)).
+- A missing SHA-256 checksum is now logged as a warning, not at `debug`.
+
 ## [0.4.0] - 2026-12-23
 
 ### Added
@@ -149,7 +174,8 @@ Initial release: a Rust port of
 - Configurable `download_timeout` (default 10 minutes) plus a 60 s inactivity
   limit; `startup_timeout` also bounds replica set initiation.
 
-[Unreleased]: https://github.com/josepdcs/memongo-rs/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/josepdcs/memongo-rs/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/josepdcs/memongo-rs/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/josepdcs/memongo-rs/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/josepdcs/memongo-rs/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/josepdcs/memongo-rs/compare/v0.1.0...v0.2.0

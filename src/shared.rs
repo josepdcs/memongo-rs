@@ -33,6 +33,7 @@ struct Key {
     download_url: Option<String>,
     download_mirror: Option<String>,
     mongod_bin: Option<PathBuf>,
+    fixtures: Option<PathBuf>,
 }
 
 impl Key {
@@ -61,6 +62,7 @@ impl Key {
             download_url: r.download_url.filter(|_| !local),
             download_mirror: mirror,
             mongod_bin: r.mongod_bin,
+            fixtures: r.fixtures,
         }
     }
 }
@@ -306,8 +308,8 @@ pub fn shared(version: &str) -> Result<&'static Server> {
 /// Like [`shared`], but accepts options.
 ///
 /// Callers passing the same configuration (version, replica set, auth,
-/// port, binary source (including the download mirror) and cache path,
-/// including the environment variables
+/// port, binary source (including the download mirror), cache and fixtures
+/// paths, including the environment variables
 /// they default to) share a server; a different configuration gets its own
 /// shared server. The timeouts of the caller that starts a server are used
 /// for it, and mongod's output goes to that caller's `tracing` subscriber.

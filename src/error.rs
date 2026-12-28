@@ -54,6 +54,11 @@ pub enum Error {
     #[error("error creating the root user: {0}")]
     CreateUser(String),
 
+    /// Loading [fixtures](crate::Options::fixtures) failed: the message names
+    /// the file and, for malformed or rejected data, the line or document.
+    #[error("error loading fixtures: {0}")]
+    Fixture(String),
+
     /// Any other I/O error.
     #[error(transparent)]
     Io(#[from] std::io::Error),
@@ -86,6 +91,7 @@ impl Error {
             Error::StartupTimeout => Error::StartupTimeout,
             Error::Replica(m) => Error::Replica(m.clone()),
             Error::CreateUser(m) => Error::CreateUser(m.clone()),
+            Error::Fixture(m) => Error::Fixture(m.clone()),
             Error::Io(e) => Error::Io(io(e)),
         }
     }
