@@ -66,7 +66,8 @@ pub struct Options {
     /// Ignored when `download_url`, `MEMONGO_DOWNLOAD_URL` or a local binary
     /// is used.
     ///
-    /// Partial versions (`"8.0"`, `"latest"`) still need MongoDB's catalog at
+    /// Partial versions (`"8.0"`, `"latest"`) pick the newest release that is
+    /// cached or that the mirror serves. They still need MongoDB's catalog at
     /// `downloads.mongodb.org`; use an exact version where it is blocked.
     ///
     /// Downloads also honour the standard `HTTPS_PROXY`, `HTTP_PROXY` and

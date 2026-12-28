@@ -10,12 +10,12 @@
 //! revalidated with their ETag once a day; when offline, stale indexes and
 //! then cached binaries are used.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use regex::Regex;
 use reqwest::StatusCode;
@@ -36,6 +36,9 @@ const TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Newest candidates checked with direct requests when no catalog lists a
 /// build for this host.
 const PROBES: usize = 5;
+/// Releases checked on a download mirror before giving up: more than
+/// [`PROBES`], since a mirror may lag several releases behind.
+const MIRROR_PROBES: usize = 20;
 const INDEX_HEADER: &str = "# memongo catalog index v1";
 
 type Version = [u32; 3];
@@ -138,17 +141,24 @@ impl Catalog {
         Ok(Catalog(catalog))
     }
 
-    /// The newest release matching `spec` whose `url_for` (the URL memongo
-    /// would download on this host, possibly on a mirror) is listed.
+    /// The newest release matching `spec` that [`lists`](Self::lists) a build
+    /// for this host.
     fn pick(&self, spec: VersionSpec, url_for: &dyn Fn(&str) -> Option<String>) -> Option<Version> {
-        self.0.iter().rev().find_map(|(&v, urls)| {
-            let url = url::Url::parse(&url_for(&format_version(v))?).ok()?;
-            // The catalog lists upstream URLs: compare the paths only.
-            let listed = urls.iter().any(|u| {
+        self.versions(spec).find(|&v| self.lists(v, url_for))
+    }
+
+    /// Whether `url_for(v)` (the URL memongo would download on this host,
+    /// possibly on a mirror) is listed for `v`.
+    fn lists(&self, v: Version, url_for: &dyn Fn(&str) -> Option<String>) -> bool {
+        let Some(url) = url_for(&format_version(v)).and_then(|u| url::Url::parse(&u).ok()) else {
+            return false;
+        };
+        // The catalog lists upstream URLs: compare the paths only.
+        self.0.get(&v).is_some_and(|urls| {
+            urls.iter().any(|u| {
                 u.strip_prefix(DOWNLOAD_BASE_URL)
                     .is_some_and(|path| url.path().ends_with(path))
-            });
-            (spec.matches(v) && listed).then_some(v)
+            })
         })
     }
 
@@ -262,18 +272,78 @@ fn resolve_for_mirror(
         return Ok(v.clone());
     }
 
-    let resolved = resolve_uncached(spec, cache_dir, timeout, sources, url_for, exists)
-        .ok_or_else(|| {
-            unsupported(
-                "no matching MongoDB release with a build for this system was found \
-                 (or MongoDB's catalog is unreachable and no matching binary is cached); \
-                 pass an exact version, download_url or mongod_bin"
-                    .into(),
-            )
-        })?;
+    let resolved = match mirror {
+        Some(_) => newest_on_mirror(spec, cache_dir, timeout, sources, url_for, exists)
+            .or_else(|| newest_cached_binary(spec, cache_dir, url_for)),
+        None => resolve_uncached(spec, cache_dir, timeout, sources, url_for, exists),
+    };
+    let resolved = resolved.ok_or_else(|| {
+        unsupported(
+            "no matching MongoDB release with a build for this system was found \
+             (or MongoDB's catalog or the download mirror is unreachable and no matching \
+             binary is cached); pass an exact version, download_url or mongod_bin"
+                .into(),
+        )
+    })?;
     info!(target: TARGET, "Resolved MongoDB version \"{version}\" to {resolved}");
     *memo = Some(resolved.clone());
     Ok(resolved)
+}
+
+/// A release listed by the catalog may be missing from a mirror: picks the
+/// newest one that is cached or that the mirror serves, checking at most
+/// [`MIRROR_PROBES`] of them.
+fn newest_on_mirror(
+    spec: VersionSpec,
+    cache_dir: &Path,
+    timeout: Duration,
+    sources: &[&str],
+    url_for: &dyn Fn(&str) -> Option<String>,
+    exists: &dyn Fn(&str, Duration) -> bool,
+) -> Option<String> {
+    let deadline = Instant::now() + timeout;
+    let available = |v: Version| {
+        url_for(&format_version(v)).is_some_and(|url| {
+            is_cached(cache_dir, &url)
+                || exists(&url, deadline.saturating_duration_since(Instant::now()))
+        })
+    };
+    let mut catalogs = sources
+        .iter()
+        .filter_map(|source| load(source, cache_dir, timeout));
+
+    // The common case, without loading the other (much larger) catalogs.
+    let first = catalogs.next()?;
+    let newest = first.versions(spec).next();
+    if let Some(v) = newest
+        && available(v)
+    {
+        return Some(format_version(v));
+    }
+
+    let catalogs: Vec<Catalog> = std::iter::once(first).chain(catalogs).collect();
+    let newest_listed = catalogs.iter().filter_map(|c| c.pick(spec, url_for)).max();
+    // As without a mirror, releases newer than the listed ones are also
+    // checked, in case the catalogs omit their build.
+    let candidates: BTreeSet<Version> = catalogs
+        .iter()
+        .flat_map(|c| {
+            c.versions(spec)
+                .filter(|&v| Some(v) > newest_listed || c.lists(v, url_for))
+        })
+        .filter(|&v| Some(v) != newest)
+        .collect();
+    candidates
+        .into_iter()
+        .rev()
+        .take(MIRROR_PROBES)
+        .find(|&v| available(v))
+        .map(format_version)
+}
+
+/// Whether the binary downloaded from `url` is in the cache.
+fn is_cached(cache_dir: &Path, url: &str) -> bool {
+    directory_name_for_url(url).is_ok_and(|dir| cache_dir.join(dir).join("mongod").exists())
 }
 
 fn resolve_uncached(
@@ -936,7 +1006,7 @@ mod tests {
                 Some(mirror),
                 &["http://127.0.0.1:9/current.json"],
                 &url_for,
-                &no_probe,
+                &|_, _| false,
             )
             .unwrap()
         };
@@ -945,20 +1015,39 @@ mod tests {
     }
 
     #[test]
-    fn a_mirror_is_probed_and_matched_against_the_catalog() {
-        let listed = json(&[("8.0.40", true, &["other"]), ("8.0.5", true, &["u2004"])]);
-        let (source, _) = serve("current", listed);
-        let cache = tempfile::tempdir().unwrap();
+    fn a_release_missing_from_the_mirror_falls_back_to_an_older_one() {
+        // current.json only has the latest patch; full.json the older ones.
+        let (current, _) = serve("current", json(&[("8.0.40", true, &["u2004"])]));
+        let (full, _) = serve(
+            "full",
+            json(&[
+                ("8.0.40", true, &["u2004"]),
+                ("8.0.5", true, &["u2004"]),
+                ("8.0.4", true, &["u2004"]),
+            ]),
+        );
         let mirror = "https://repo.example/mongodb?token=abc";
         let url_for = |v: &str| Some(mirrored(url("u2004", v), Some(mirror)));
         let probed = RefCell::new(Vec::new());
         let exists = |u: &str, _: Duration| {
             probed.borrow_mut().push(u.to_string());
-            false
+            u == url_for("8.0.4").unwrap()
         };
-        let v = resolve_with("8.0", cache.path(), T, &[&source], &url_for, &exists);
-        assert_eq!(v.unwrap(), "8.0.5");
-        assert_eq!(*probed.borrow(), [url_for("8.0.40").unwrap()]);
+        let cache = tempfile::tempdir().unwrap();
+        let v = resolve_for_mirror(
+            "8.0",
+            cache.path(),
+            T,
+            Some(mirror),
+            &[&current, &full],
+            &url_for,
+            &exists,
+        );
+        assert_eq!(v.unwrap(), "8.0.4");
+        assert_eq!(
+            *probed.borrow(),
+            ["8.0.40", "8.0.5", "8.0.4"].map(|v| url_for(v).unwrap())
+        );
     }
 
     #[test]
