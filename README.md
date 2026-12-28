@@ -168,7 +168,7 @@ server.load_fixtures(&database, "tests/fixtures/shop")?;
 ```
 
 - `.json` files hold [Extended JSON](https://www.mongodb.com/docs/manual/reference/mongodb-extended-json/) (`{"$oid": "..."}`, `{"$date": "..."}`, ...): an array of documents, or one document after another, as `mongoexport` writes them.
-- `.bson` files are those of a `mongodump` directory. Its metadata, and so indexes, is not restored; archives (`--archive`) and gzip are not supported.
+- `.bson` files are those of a `mongodump` directory, loaded into the collection their metadata file names. Indexes are not restored and `--oplog` is not replayed; archives (`--archive`) and gzip are not supported.
 - Other files and `system.*` collections are ignored.
 - Errors (`Error::Fixture`) name the file and the line or document.
 - With authentication, fixtures need `root_user`.

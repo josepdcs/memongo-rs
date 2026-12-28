@@ -2,6 +2,7 @@
 //! mongod running with `--auth`.
 
 use std::io;
+use std::ops::RangeInclusive;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -11,6 +12,10 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 
 use crate::wire::{CommandError, Connection, invalid};
+
+/// The minimum the MongoDB specification allows, and a maximum that can still
+/// be derived within the authentication timeout (mongod's default is 15 000).
+const ITERATIONS: RangeInclusive<u32> = 4096..=1_000_000;
 
 /// Authenticates `user`, defined in the `admin` database, on `connection`.
 pub(crate) fn authenticate(
@@ -41,14 +46,22 @@ pub(crate) fn authenticate(
             "payload": binary(message),
         }
     };
-    let reply = connection.run("admin", step(last))?;
+    let mut reply = connection.run("admin", step(last))?;
     if payload(&reply)? != format!("v={server_signature}") {
         return Err(invalid("mongod failed to prove it knows the password").into());
     }
-    if !reply.get_bool("done").unwrap_or(false) {
-        connection.run("admin", step(String::new()))?;
+    // Without `skipEmptyExchange`, one more empty step ends the conversation.
+    if !is_done(&reply) {
+        reply = connection.run("admin", step(String::new()))?;
+    }
+    if !is_done(&reply) {
+        return Err(invalid("mongod did not finish the authentication").into());
     }
     Ok(())
+}
+
+fn is_done(reply: &Document) -> bool {
+    reply.get_bool("done") == Ok(true)
 }
 
 fn binary(message: String) -> Binary {
@@ -102,6 +115,11 @@ impl Client {
         }
         let salt = STANDARD.decode(field("s=")?).map_err(invalid)?;
         let iterations: u32 = field("i=")?.parse().map_err(invalid)?;
+        if !ITERATIONS.contains(&iterations) {
+            return Err(invalid(format!(
+                "unsupported SCRAM iteration count {iterations}, not in {ITERATIONS:?}"
+            )));
+        }
 
         let mut salted = [0; 32];
         pbkdf2::pbkdf2_hmac::<Sha256>(self.password.as_bytes(), &salt, iterations, &mut salted);
@@ -132,6 +150,50 @@ fn hmac(key: &[u8], data: &[u8]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire::tests::fake_server;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn rejects_iteration_counts_out_of_range() {
+        let client = Client::new("user", "pencil", "nonce").unwrap();
+        for i in [1, 4095, 1_000_001, u32::MAX] {
+            let err = client
+                .final_message(&format!("r=nonce1,s=c2FsdA==,i={i}"))
+                .unwrap_err();
+            assert!(err.to_string().contains("iteration count"), "{err}");
+        }
+    }
+
+    #[test]
+    fn an_unfinished_conversation_is_a_failure() {
+        const SERVER_FIRST: &str = "s=c2FsdA==,i=4096";
+        for done in [true, false] {
+            let client_nonce = Mutex::new(String::new());
+            let (port, _) = fake_server(move |c| {
+                let sent = std::str::from_utf8(c.get_binary_generic("payload").unwrap()).unwrap();
+                let mut nonce = client_nonce.lock().unwrap();
+                let reply = if c.contains_key("saslStart") {
+                    *nonce = sent.rsplit_once("r=").unwrap().1.to_string();
+                    format!("r={nonce},{SERVER_FIRST}")
+                } else {
+                    let client = Client::new("user", "pencil", &nonce).unwrap();
+                    let first = format!("r={nonce},{SERVER_FIRST}");
+                    format!("v={}", client.final_message(&first).unwrap().1)
+                };
+                Some(doc! {
+                    "ok": 1.0,
+                    "conversationId": 1,
+                    "done": done && c.contains_key("saslContinue"),
+                    "payload": binary(reply),
+                })
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut connection = Connection::open(port, deadline).unwrap();
+            let result = authenticate(&mut connection, "user", "pencil");
+            assert_eq!(result.is_ok(), done, "{result:?}");
+        }
+    }
 
     /// The example exchange of RFC 7677.
     #[test]

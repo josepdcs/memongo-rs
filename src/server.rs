@@ -606,7 +606,8 @@ impl Server {
     ///
     /// `.json` files hold [Extended JSON]: an array of documents, or one
     /// document after another, as `mongoexport` writes them. `.bson` files are
-    /// `mongodump`'s; its metadata (and so indexes) is not restored. Other
+    /// `mongodump`'s, named as their metadata file says; indexes are not
+    /// restored, and `--oplog` is not replayed. Other
     /// files, and `system.*` collections, are ignored. All files are read
     /// before anything is inserted; inserting over existing `_id`s fails.
     ///

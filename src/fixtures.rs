@@ -17,6 +17,8 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 /// Documents and bytes per `insert`; mongod accepts 100 000 and 48 MB.
 const BATCH_DOCUMENTS: usize = 1000;
 const BATCH_BYTES: usize = 16 * 1024 * 1024;
+/// The largest document mongod stores.
+const MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
 
 /// The documents of one fixture file.
 #[derive(Debug)]
@@ -80,7 +82,10 @@ pub(crate) fn read_databases(dir: &Path) -> Result<Vec<Fixture>> {
                 .and_then(|n| n.to_str())
                 .ok_or_else(|| error(&path, "the database name is not valid UTF-8"))?;
             fixtures.extend(read_collections(database, &path)?);
-        } else if collection_name(&path).is_some() {
+        } else if collection_name(&path).is_some()
+            // `mongodump --oplog` writes this at the root; it is not replayed.
+            && path.file_name() != Some("oplog.bson".as_ref())
+        {
             return Err(error(
                 &path,
                 "fixture files go in a directory named after their database",
@@ -100,25 +105,49 @@ fn read_collections(database: &str, dir: &Path) -> Result<Vec<Fixture>> {
             continue;
         };
         let bytes = fs::read(&file).map_err(|e| error(&file, e))?;
-        let documents = if file.extension().is_some_and(|e| e == "bson") {
+        let is_bson = file.extension().is_some_and(|e| e == "bson");
+        let documents = if is_bson {
             parse_bson(&bytes)
         } else {
             parse_json(&bytes)
         }
         .map_err(|message| error(&file, message))?;
-        // E.g. a NUL in a field name: better found before inserting anything.
+        // Found now rather than after inserting part of the data.
         for (i, document) in documents.iter().enumerate() {
-            bson::to_vec(document)
-                .map_err(|e| error(&file, format!("document #{}: {e}", i + 1)))?;
+            let at = |message| error(&file, format!("document #{}: {message}", i + 1));
+            // E.g. a NUL in a field name.
+            let size = bson::to_vec(document).map_err(|e| at(e.to_string()))?.len();
+            if size > MAX_DOCUMENT_BYTES {
+                return Err(at(format!("{size} bytes, over MongoDB's 16 MiB limit")));
+            }
         }
+        let collection = match is_bson {
+            true => dumped_collection_name(&file)?,
+            false => None,
+        }
+        .unwrap_or_else(|| collection.to_string());
         fixtures.push(Fixture {
             database: database.to_string(),
-            collection: collection.to_string(),
+            collection,
             documents,
             file,
         });
     }
     Ok(fixtures)
+}
+
+/// The collection `mongodump` took `file` from, according to the metadata next
+/// to it: it escapes or truncates some names to make file names.
+fn dumped_collection_name(file: &Path) -> Result<Option<String>> {
+    let metadata = file.with_extension("metadata.json");
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    let bytes = fs::read(&metadata).map_err(|e| error(&metadata, e))?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|e| error(&metadata, e))?;
+    // Older versions of mongodump do not record it.
+    Ok(value["collectionName"].as_str().map(str::to_string))
 }
 
 /// Extended JSON: an array of documents, or documents one after another (as
@@ -292,7 +321,11 @@ mod tests {
             .map(|d| bson::to_vec(&d).unwrap())
             .concat();
         write(dir.path(), "users/dumped.bson", &dump);
-        write(dir.path(), "users/dumped.metadata.json", b"not loaded");
+        write(
+            dir.path(),
+            "users/dumped.metadata.json",
+            br#"{"collectionName": "dumped"}"#,
+        );
         write(dir.path(), "users/system.views.bson", b"not loaded");
         write(dir.path(), "users/README.md", b"not loaded");
         write(dir.path(), "users/folder.json/nested", b"not loaded");
@@ -360,6 +393,39 @@ mod tests {
         write(dir.path(), "coll.json", b"[]");
         let err = read_databases(dir.path()).unwrap_err().to_string();
         assert!(err.contains("named after their database"), "{err}");
+    }
+
+    #[test]
+    fn reads_what_mongodump_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let dump = bson::to_vec(&doc! { "n": 1 }).unwrap();
+        write(dir.path(), "oplog.bson", &dump);
+        write(dir.path(), "db/a%2Fb.bson", &dump);
+        write(
+            dir.path(),
+            "db/a%2Fb.metadata.json",
+            br#"{"indexes": [], "collectionName": "a/b"}"#,
+        );
+        write(dir.path(), "db/old.bson", &dump);
+        write(dir.path(), "db/old.metadata.json", br#"{"indexes": []}"#);
+        let names: Vec<String> = read_databases(dir.path())
+            .unwrap()
+            .into_iter()
+            .map(|f| f.collection)
+            .collect();
+        assert_eq!(names, ["a/b", "old"]);
+    }
+
+    #[test]
+    fn oversized_documents_are_rejected_before_inserting() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = format!("{{}}\n{{\"a\": \"{}\"}}", "x".repeat(MAX_DOCUMENT_BYTES));
+        write(dir.path(), "a.json", big.as_bytes());
+        let err = read_database("db", dir.path()).unwrap_err().to_string();
+        assert!(
+            err.contains("a.json: document #2") && err.contains("16 MiB"),
+            "{err}"
+        );
     }
 
     #[test]
