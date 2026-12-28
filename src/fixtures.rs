@@ -48,10 +48,16 @@ fn entries(dir: &Path) -> Result<Vec<PathBuf>> {
 /// `<name>.bson`, other than what `mongodump` writes besides the documents.
 fn collection_name(path: &Path) -> Option<&str> {
     let (name, extension) = path.file_name()?.to_str()?.rsplit_once('.')?;
-    let fixture = matches!(extension, "json" | "bson")
+    let documents = match extension {
+        "json" => !name.ends_with(".metadata"),
+        "bson" => true,
+        _ => false,
+    };
+    let fixture = documents
         && !name.is_empty()
-        && !name.ends_with(".metadata")
-        && !name.starts_with("system.");
+        && !name.starts_with("system.")
+        // Reading e.g. a named pipe could block forever.
+        && path.is_file();
     fixture.then_some(name)
 }
 
@@ -100,6 +106,11 @@ fn read_collections(database: &str, dir: &Path) -> Result<Vec<Fixture>> {
             parse_json(&bytes)
         }
         .map_err(|message| error(&file, message))?;
+        // E.g. a NUL in a field name: better found before inserting anything.
+        for (i, document) in documents.iter().enumerate() {
+            bson::to_vec(document)
+                .map_err(|e| error(&file, format!("document #{}: {e}", i + 1)))?;
+        }
         fixtures.push(Fixture {
             database: database.to_string(),
             collection: collection.to_string(),
@@ -194,8 +205,9 @@ fn insert(
         // The collection is still expected to exist.
         const NAMESPACE_EXISTS: &str = "(code 48)";
         return match run(doc! { "create": collection }) {
-            Err(e) if !e.to_string().ends_with(NAMESPACE_EXISTS) => Err(e),
-            _ => Ok(()),
+            Ok(reply) => check_write_concern(file, &reply),
+            Err(e) if e.to_string().ends_with(NAMESPACE_EXISTS) => Ok(()),
+            Err(e) => Err(e),
         };
     }
     let mut start = 0;
@@ -215,9 +227,24 @@ fn insert(
                 ),
             ));
         }
+        check_write_concern(file, &reply)?;
         start += batch.len();
     }
     Ok(())
+}
+
+/// mongod replies `ok` even if a write was not acknowledged as requested.
+fn check_write_concern(file: &Path, reply: &Document) -> Result<()> {
+    match reply.get_document("writeConcernError") {
+        Ok(e) => Err(error(
+            file,
+            format!(
+                "write concern error: {}",
+                e.get_str("errmsg").unwrap_or("write not acknowledged")
+            ),
+        )),
+        Err(_) => Ok(()),
+    }
 }
 
 /// How many of `documents` go into the next `insert`: at least one.
@@ -268,6 +295,8 @@ mod tests {
         write(dir.path(), "users/dumped.metadata.json", b"not loaded");
         write(dir.path(), "users/system.views.bson", b"not loaded");
         write(dir.path(), "users/README.md", b"not loaded");
+        write(dir.path(), "users/folder.json/nested", b"not loaded");
+        write(dir.path(), "users/v2.metadata.bson", &dump);
 
         let fixtures = read_databases(dir.path()).unwrap();
         let summary: Vec<_> = fixtures
@@ -286,7 +315,8 @@ mod tests {
                 ("shop", "array", 2),
                 ("shop", "empty", 0),
                 ("shop", "lines", 2),
-                ("users", "dumped", 2)
+                ("users", "dumped", 2),
+                ("users", "v2.metadata", 2)
             ]
         );
         // Extended JSON is decoded, and the field order is kept.
@@ -302,6 +332,7 @@ mod tests {
             ("a.json", &b"{\"n\": 1}\n{\"n\": }\n"[..], "line 2"),
             ("a.json", b"[{\"n\": 1},\n oops]", "line 2"),
             ("a.json", b"[{}, 3]", "document #2"),
+            ("a.json", b"[{}, {\"a\\u0000b\": 1}]", "document #2"),
             (
                 "a.json",
                 b"[{}, {\"a\": {\"$oid\": \"no\"}}]",
@@ -329,6 +360,23 @@ mod tests {
         write(dir.path(), "coll.json", b"[]");
         let err = read_databases(dir.path()).unwrap_err().to_string();
         assert!(err.contains("named after their database"), "{err}");
+    }
+
+    #[test]
+    fn a_write_concern_error_is_a_failure() {
+        for contents in ["[]", "[{}]"] {
+            let dir = tempfile::tempdir().unwrap();
+            write(dir.path(), "a.json", contents.as_bytes());
+            let fixtures = read_database("db", dir.path()).unwrap();
+            let (port, _) = fake_server(|_| {
+                Some(doc! { "ok": 1.0, "writeConcernError": { "errmsg": "no majority" } })
+            });
+            let err = load(port, None, &fixtures).unwrap_err().to_string();
+            assert!(
+                err.contains("a.json") && err.contains("no majority"),
+                "{err}"
+            );
+        }
     }
 
     #[test]

@@ -200,16 +200,9 @@ pub(crate) fn start_blocking(mut opts: Options) -> Result<Server> {
     );
     let _entered = span.enter();
 
-    let auto_port = opts.fill_defaults()?;
-    span.record("port", opts.port);
-    let exact = crate::mongobin::catalog::is_exact(&opts.mongo_version);
-    if exact {
-        span.record("version", opts.mongo_version.as_str());
-    }
-    info!(target: TARGET, "Starting MongoDB with options {opts:?}");
-
-    // Read before starting anything, so that mistakes are reported early.
-    if opts.fixtures.is_some() && opts.auth && opts.root_user.is_none() {
+    // Read before anything else (even resolving the version, which may need
+    // the network), so that mistakes are reported early.
+    if opts.fixtures.is_some() && (opts.auth && opts.root_user.is_none()) {
         return Err(Error::Fixture(AUTH_NEEDS_ROOT_USER.into()));
     }
     let fixtures = opts
@@ -217,6 +210,14 @@ pub(crate) fn start_blocking(mut opts: Options) -> Result<Server> {
         .as_deref()
         .map(fixtures::read_databases)
         .transpose()?;
+
+    let auto_port = opts.fill_defaults()?;
+    span.record("port", opts.port);
+    let exact = crate::mongobin::catalog::is_exact(&opts.mongo_version);
+    if exact {
+        span.record("version", opts.mongo_version.as_str());
+    }
+    info!(target: TARGET, "Starting MongoDB with options {opts:?}");
 
     let bin_path = opts.get_or_download_bin_path()?;
     debug!(target: TARGET, "Using binary {}", bin_path.display());

@@ -265,6 +265,18 @@ type Starter = fn(Options) -> Result<Server>;
 
 static SLOTS: LazyLock<Mutex<HashMap<Key, &'static Slot>>> = LazyLock::new(Default::default);
 
+/// Makes a relative fixtures path absolute, so that both the key and the
+/// startup refer to the directory it names now, even if the current directory
+/// changes.
+fn with_absolute_fixtures(mut opts: Options) -> Options {
+    if let Some(dir) = &mut opts.fixtures
+        && let Ok(absolute) = std::path::absolute(&*dir)
+    {
+        *dir = absolute;
+    }
+    opts
+}
+
 fn slot_for(opts: &Options) -> &'static Slot {
     // Resolving the key may read files: do it before taking the global lock.
     let key = Key::new(opts, &options::env);
@@ -318,6 +330,7 @@ pub fn shared(version: &str) -> Result<&'static Server> {
 /// error included; a call made after a failure tries again. If mongod exits
 /// unexpectedly, the next call starts a new server.
 pub fn shared_with_options(opts: Options) -> Result<&'static Server> {
+    let opts = with_absolute_fixtures(opts);
     let slot = slot_for(&opts);
     match slot.next() {
         Next::Return(server) => Ok(server),
@@ -343,6 +356,7 @@ pub async fn shared_async(version: &str) -> Result<&'static Server> {
 #[cfg(feature = "tokio")]
 #[cfg_attr(docsrs, doc(cfg(feature = "tokio")))]
 pub async fn shared_with_options_async(opts: Options) -> Result<&'static Server> {
+    let opts = with_absolute_fixtures(opts);
     let slot = slot_for(&opts);
     match slot.next() {
         Next::Return(server) => Ok(server),
@@ -379,6 +393,13 @@ mod tests {
         Key::new(o, &move |name| {
             env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
         })
+    }
+
+    #[test]
+    fn shared_fixture_paths_are_absolute() {
+        let opts = with_absolute_fixtures(Options::new("8.0.4").fixtures("data"));
+        let expected = std::env::current_dir().unwrap().join("data");
+        assert_eq!(opts.fixtures, Some(expected));
     }
 
     #[test]

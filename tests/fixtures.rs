@@ -27,6 +27,13 @@ fn mistakes_are_reported_before_mongod_is_started() {
         "{err}"
     );
 
+    // Neither is the version resolved, which this one would fail.
+    let err = Options::new("8.x")
+        .fixtures(dir.path())
+        .start()
+        .unwrap_err();
+    assert!(matches!(err, Error::Fixture(_)), "{err}");
+
     let err = opts.auth(true).start().unwrap_err();
     assert!(matches!(err, Error::Fixture(_)), "{err}");
     assert!(err.to_string().contains("root_user"), "{err}");
