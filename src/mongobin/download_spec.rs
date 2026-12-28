@@ -6,6 +6,26 @@ use crate::error::{Error, Result};
 
 type Version = [u32; 3];
 
+/// Where MongoDB publishes its community tarballs.
+pub(crate) const DOWNLOAD_BASE_URL: &str = "https://fastdl.mongodb.org";
+
+/// `url` with [`DOWNLOAD_BASE_URL`] replaced by `mirror`, if any. The path is
+/// appended to the mirror's, keeping its query (e.g. an access token).
+pub(crate) fn mirrored(url: String, mirror: Option<&str>) -> String {
+    let (Some(mirror), Some(path)) = (mirror, url.strip_prefix(DOWNLOAD_BASE_URL)) else {
+        return url;
+    };
+    match url::Url::parse(mirror) {
+        Ok(mut base) if !base.cannot_be_a_base() => {
+            base.set_path(&format!("{}{path}", base.path().trim_end_matches('/')));
+            base.set_fragment(None);
+            base.into()
+        }
+        // Not a usable URL: the download reports it.
+        _ => format!("{}{path}", mirror.trim_end_matches('/')),
+    }
+}
+
 /// Describes the host system; overridable for tests.
 #[derive(Debug, Clone)]
 pub struct SystemInfo {
@@ -64,7 +84,7 @@ impl DownloadSpec {
             };
             name += &format!("{}-{}.tgz", self.arch, self.version);
         }
-        format!("https://fastdl.mongodb.org/{}/{}", self.platform, name)
+        format!("{DOWNLOAD_BASE_URL}/{}/{}", self.platform, name)
     }
 }
 
