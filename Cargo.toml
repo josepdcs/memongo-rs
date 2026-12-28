@@ -13,9 +13,9 @@ categories = ["development-tools::testing", "database"]
 include = ["src/**/*.rs", "examples/**/*.rs", "tests/**/*.rs", "Cargo.toml", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "CHANGELOG.md"]
 
 [dependencies]
+bson = "2.15.0"
 flate2 = "1.1.11"
 hex = "0.4.3"
-mongodb = { version = "3.11.0", features = ["sync"] }
 rand = "0.10.5"
 regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "rustls"] }
@@ -36,6 +36,7 @@ tokio = ["dep:tokio"]
 
 [dev-dependencies]
 log = "0.4"
+mongodb = { version = "3.11.0", features = ["sync"] }
 tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "time"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

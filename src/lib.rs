@@ -90,6 +90,7 @@ mod random;
 mod server;
 mod shared;
 mod trace;
+mod wire;
 
 pub use error::{Error, Result};
 pub use options::Options;
