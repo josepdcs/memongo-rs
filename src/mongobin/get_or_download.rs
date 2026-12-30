@@ -290,6 +290,7 @@ fn extract_binaries<'a>(
             names
                 .iter()
                 .copied()
+                .filter(|&n| found.iter().all(|(f, _)| *f != n))
                 .find(|&n| p.file_name() == Some(n.as_ref()))
         });
         if let Some(name) = name {
@@ -397,6 +398,8 @@ mod tests {
         let data = tgz(&[
             ("mongodb-x/README", b"hi"),
             ("mongodb-x/bin/mongod", b"binary"),
+            // Only the first of each counts.
+            ("mongodb-y/bin/mongod", b"again"),
             ("mongodb-x/bin/mongos", b"router"),
         ]);
         let dir = tempfile::tempdir().unwrap();

@@ -3,7 +3,7 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use bson::{Document, doc};
+use bson::{Bson, Document, doc};
 use tracing::warn;
 
 use crate::error::{Error, Result};
@@ -85,7 +85,7 @@ pub(crate) fn init_replica_set(
                 Some(member) => member,
                 None => connection.insert(connect(port)?),
             };
-            match member_state(member) {
+            match member_state(member).map(|(state, _)| state) {
                 Ok(State::Primary) => primary = Some(port),
                 Ok(State::Secondary) => secondaries += 1,
                 Ok(State::Other) => {}
@@ -103,13 +103,25 @@ pub(crate) fn init_replica_set(
     }
 }
 
-/// The port of the current primary among the members on `ports`.
-pub(crate) fn find_primary(ports: &[u16], deadline: Instant) -> Option<u16> {
+/// The port of the current primary of the replica set `name`, initiated on the
+/// ports `members`, looking only at the `live` ones.
+pub(crate) fn find_primary(
+    name: &str,
+    members: &[u16],
+    live: &[u16],
+    deadline: Instant,
+) -> Option<u16> {
+    let hosts: Vec<Bson> = members.iter().map(|&p| Bson::String(host(p))).collect();
     loop {
-        for &port in ports {
+        for &port in live {
             let deadline = deadline.min(Instant::now() + MEMBER_TIMEOUT);
             let state = Connection::open(port, deadline).and_then(|mut c| member_state(&mut c));
-            if matches!(state, Ok(State::Primary)) {
+            // The port of a member that exited may be taken by another mongod
+            // by now: it has to be a primary of this very set.
+            if let Ok((State::Primary, hello)) = state
+                && hello.get_str("setName") == Ok(name)
+                && hello.get_array("hosts") == Ok(&hosts)
+            {
                 return Some(port);
             }
         }
@@ -126,9 +138,10 @@ enum State {
     Other,
 }
 
-/// Uses `hello`, falling back to the legacy `isMaster` on servers that lack
-/// it (e.g. 4.4.0 and 4.4.1; `hello` was backported only to later patches).
-fn member_state(member: &mut Connection) -> std::result::Result<State, CommandError> {
+/// The member's state, and the reply telling it. Uses `hello`, falling back to
+/// the legacy `isMaster` on servers that lack it (e.g. 4.4.0 and 4.4.1;
+/// `hello` was backported only to later patches).
+fn member_state(member: &mut Connection) -> std::result::Result<(State, Document), CommandError> {
     const COMMAND_NOT_FOUND: i32 = 59;
     let (reply, primary) = match member.run("admin", doc! { "hello": 1 }) {
         Ok(reply) => (reply, "isWritablePrimary"),
@@ -138,13 +151,14 @@ fn member_state(member: &mut Connection) -> std::result::Result<State, CommandEr
         }) => (member.run("admin", doc! { "isMaster": 1 })?, "ismaster"),
         Err(e) => return Err(e),
     };
-    Ok(if reply.get_bool(primary) == Ok(true) {
+    let state = if reply.get_bool(primary) == Ok(true) {
         State::Primary
     } else if reply.get_bool("secondary") == Ok(true) {
         State::Secondary
     } else {
         State::Other
-    })
+    };
+    Ok((state, reply))
 }
 
 /// Adds the replica sets `shards` (name and members' ports) to the cluster of
@@ -181,6 +195,7 @@ mod tests {
     use super::*;
     use crate::wire::tests::fake_server;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     const ELECTION: Duration = Duration::from_secs(3);
 
@@ -221,6 +236,37 @@ mod tests {
                 "isMaster"
             ]
         );
+    }
+
+    #[test]
+    fn only_a_live_member_of_this_set_is_taken_as_primary() {
+        let server = |set: Option<&'static str>, hosts: Arc<Mutex<Vec<String>>>| {
+            fake_server(move |_| {
+                let mut reply = doc! { "ok": 1.0, "isWritablePrimary": true };
+                if let Some(set) = set {
+                    reply.insert("setName", set);
+                    reply.insert("hosts", hosts.lock().unwrap().clone());
+                }
+                Some(reply)
+            })
+        };
+        let ours = Arc::new(Mutex::new(Vec::new()));
+        let theirs = Arc::new(Mutex::new(vec!["localhost:1".to_string()]));
+        // Reused ports: a standalone, and a member of another set.
+        let (standalone, _) = server(None, ours.clone());
+        let (stranger, _) = server(Some("rs0"), theirs);
+        let (dead, contacted) = server(Some("rs0"), ours.clone());
+        let (primary, _) = server(Some("rs0"), ours.clone());
+        let members = [standalone, stranger, dead, primary];
+        *ours.lock().unwrap() = members.map(host).to_vec();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let live = [standalone, stranger, primary];
+        assert_eq!(
+            find_primary("rs0", &members, &live, deadline),
+            Some(primary)
+        );
+        assert!(contacted.lock().unwrap().is_empty());
     }
 
     #[test]

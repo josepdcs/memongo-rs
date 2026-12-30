@@ -286,7 +286,7 @@ pub(crate) fn start_blocking(mut opts: Options) -> Result<Server> {
         deadline,
     )?;
     if let Some(fixtures) = &fixtures {
-        fixtures::load(server.primary(deadline)?, server.credentials(), fixtures)?;
+        fixtures::load(server.primary()?, server.credentials(), fixtures)?;
     }
     Ok(server)
 }
@@ -857,9 +857,7 @@ impl Server {
         if self.auth && self.credentials.is_none() {
             return Err(Error::Fixture(AUTH_NEEDS_ROOT_USER.into()));
         }
-        let primary = self
-            .primary(Instant::now() + PRIMARY_TIMEOUT)
-            .map_err(|e| Error::Fixture(e.to_string()))?;
+        let primary = self.primary().map_err(|e| Error::Fixture(e.to_string()))?;
         fixtures::load(primary, self.credentials(), &fixtures)
     }
 
@@ -946,13 +944,15 @@ impl Server {
         self.procs.get_mut().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The port of the process that takes writes, waiting until `deadline`
-    /// for a replica set to have a primary.
-    fn primary(&self, deadline: Instant) -> Result<u16> {
-        if self.hosts.len() < 2 {
+    /// The port of the process that takes writes, waiting for a replica set
+    /// to have a primary.
+    fn primary(&self) -> Result<u16> {
+        let Some(set) = self.replica_set.as_deref().filter(|_| self.hosts.len() > 1) else {
             return Ok(self.port);
-        }
-        find_primary(&self.hosts, deadline)
+        };
+        let live: Vec<u16> = self.procs().nodes.iter().map(|n| n.port).collect();
+        let deadline = Instant::now() + PRIMARY_TIMEOUT;
+        find_primary(set, &self.hosts, &live, deadline)
             .ok_or_else(|| Error::Replica("the replica set has no primary".into()))
     }
 
