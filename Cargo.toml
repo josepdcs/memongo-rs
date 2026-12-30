@@ -13,7 +13,7 @@ categories = ["development-tools::testing", "database"]
 include = ["src/**/*.rs", "examples/**/*.rs", "examples/fixtures/**/*.json", "tests/**/*.rs", "Cargo.toml", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "CHANGELOG.md"]
 
 [dependencies]
-base64 = "0.22.1"
+base64 = "0.23.1"
 bson = "2.15.0"
 flate2 = "1.1.11"
 hex = "0.4.3"
