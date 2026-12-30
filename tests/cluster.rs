@@ -9,6 +9,8 @@ use memongo::{Options, Server};
 use mongodb::bson::{Bson, Document, doc};
 use mongodb::options::{Acknowledgment, WriteConcern};
 use mongodb::sync::Client;
+use rustix::io::Errno;
+use rustix::process::{Pid, test_kill_process};
 
 fn mongod() -> Option<PathBuf> {
     std::env::var_os("MEMONGO_MONGOD_BIN").map(PathBuf::from)
@@ -29,10 +31,13 @@ fn primary(client: &Client) -> String {
     hello.get_str("primary").unwrap().to_string()
 }
 
-/// Whether every process in `pids` is gone and was reaped.
+/// Whether every process in `pids` is gone and was reaped (`ESRCH`: a zombie
+/// can still be signalled).
 fn all_gone(pids: &[u32]) -> bool {
-    pids.iter()
-        .all(|pid| !std::path::Path::new(&format!("/proc/{pid}")).exists())
+    pids.iter().all(|&pid| {
+        let pid = Pid::from_raw(pid.try_into().unwrap()).unwrap();
+        test_kill_process(pid) == Err(Errno::SRCH)
+    })
 }
 
 fn write_to_all(server: &Server, members: u32) {
