@@ -82,6 +82,7 @@
 #![warn(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+mod cluster;
 mod error;
 mod fixtures;
 pub mod mongobin;

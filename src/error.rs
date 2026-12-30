@@ -45,9 +45,14 @@ pub enum Error {
     #[error("timed out waiting for mongod to start")]
     StartupTimeout,
 
-    /// The single-node replica set could not be initiated.
+    /// The replica set could not be initiated.
     #[error("replica set error: {0}")]
     Replica(String),
+
+    /// A sharded cluster ([`Options::shards`](crate::Options::shards)) could
+    /// not be set up.
+    #[error("sharded cluster error: {0}")]
+    Sharding(String),
 
     /// The root user requested with
     /// [`Options::root_user`](crate::Options::root_user) could not be created.
@@ -90,6 +95,7 @@ impl Error {
             Error::Startup(m) => Error::Startup(m.clone()),
             Error::StartupTimeout => Error::StartupTimeout,
             Error::Replica(m) => Error::Replica(m.clone()),
+            Error::Sharding(m) => Error::Sharding(m.clone()),
             Error::CreateUser(m) => Error::CreateUser(m.clone()),
             Error::Fixture(m) => Error::Fixture(m.clone()),
             Error::Io(e) => Error::Io(io(e)),

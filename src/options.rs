@@ -39,6 +39,21 @@ pub struct Options {
     /// returns once the node is a writable primary.
     pub replica_set: bool,
 
+    /// Members of the replica set, up to 7 (mongod's voting limit); 0 and 1
+    /// mean a single node. With [`shards`](Self::shards), the members of each
+    /// shard. Startup returns once there is a primary and every other member
+    /// is a secondary.
+    pub replica_set_members: u32,
+
+    /// Run a sharded cluster with this many shards (each a replica set of
+    /// [`replica_set_members`](Self::replica_set_members)), a config server
+    /// and a `mongos`, which clients connect to; 0 means no sharding.
+    /// [`auth`](Self::auth) needs [`root_user`](Self::root_user) then, and
+    /// `mongos` must be next to [`mongod_bin`](Self::mongod_bin), if given.
+    /// [`extra_args`](Self::extra_args) and
+    /// [`storage_engine`](Self::storage_engine) apply to the shards only.
+    pub shards: u32,
+
     /// Port to run MongoDB on. 0 means a random (OS-assigned) free port, or
     /// `MEMONGO_MONGOD_PORT` if set.
     pub port: u16,
@@ -81,8 +96,9 @@ pub struct Options {
     /// How long to wait for mongod to become ready, excluding download time.
     /// It covers detecting the version (when `mongo_version` is empty),
     /// starting mongod (including port collision retries) and, with
-    /// `replica_set`, initiating the replica set and electing a
-    /// primary. Zero means the default of 10 seconds.
+    /// replica set and electing a
+    /// primary. Zero means the default of 10 seconds, or 60 with several
+    /// replica set members or shards.
     pub startup_timeout: Duration,
 
     /// Maximum time to download the mongod tarball. The download also fails
@@ -96,6 +112,15 @@ pub struct Options {
     /// is shorter. The watcher process, which stops mongod if this process
     /// exits without doing so (e.g. a shared server), waits this long too.
     pub shutdown_timeout: Duration,
+
+    /// How long replica set members wait without hearing from the primary
+    /// before electing a new one (`electionTimeoutMillis`; heartbeats are
+    /// sent four times as often). Only used with several members; zero means
+    /// the default of 2 seconds, instead of mongod's 10. Raise it on slow
+    /// machines that see spurious elections, keeping it well under
+    /// [`startup_timeout`](Self::startup_timeout): the first election can
+    /// take this long.
+    pub election_timeout: Duration,
 
     /// Pass `--auth` to mongod.
     pub auth: bool,
@@ -136,6 +161,8 @@ impl fmt::Debug for Options {
         // Destructured so that a new field cannot be forgotten here.
         let Options {
             replica_set,
+            replica_set_members,
+            shards,
             port,
             cache_path,
             mongo_version,
@@ -145,6 +172,7 @@ impl fmt::Debug for Options {
             startup_timeout,
             download_timeout,
             shutdown_timeout,
+            election_timeout,
             auth,
             extra_args,
             storage_engine,
@@ -153,6 +181,8 @@ impl fmt::Debug for Options {
         } = self;
         f.debug_struct("Options")
             .field("replica_set", replica_set)
+            .field("replica_set_members", replica_set_members)
+            .field("shards", shards)
             .field("port", port)
             .field("cache_path", cache_path)
             .field("mongo_version", mongo_version)
@@ -162,6 +192,7 @@ impl fmt::Debug for Options {
             .field("startup_timeout", startup_timeout)
             .field("download_timeout", download_timeout)
             .field("shutdown_timeout", shutdown_timeout)
+            .field("election_timeout", election_timeout)
             .field("auth", auth)
             .field("extra_args", extra_args)
             .field("storage_engine", storage_engine)
@@ -192,7 +223,11 @@ pub(crate) enum Versions {
 }
 
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+/// For several processes, which also have to elect primaries.
+const DEFAULT_CLUSTER_STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+/// mongod's own default, 10 seconds, is meant for real networks.
+const DEFAULT_ELECTION_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
@@ -258,6 +293,20 @@ impl Options {
         self
     }
 
+    /// Sets [`replica_set_members`](Self::replica_set_members) and enables
+    /// [`replica_set`](Self::replica_set).
+    pub fn replica_set_members(mut self, members: u32) -> Self {
+        self.replica_set_members = members;
+        self.replica_set = true;
+        self
+    }
+
+    /// Sets [`shards`](Self::shards).
+    pub fn sharded(mut self, shards: u32) -> Self {
+        self.shards = shards;
+        self
+    }
+
     /// Sets [`port`](Self::port).
     pub fn port(mut self, port: u16) -> Self {
         self.port = port;
@@ -297,6 +346,12 @@ impl Options {
     /// Sets [`download_timeout`](Self::download_timeout).
     pub fn download_timeout(mut self, timeout: Duration) -> Self {
         self.download_timeout = timeout;
+        self
+    }
+
+    /// Sets [`election_timeout`](Self::election_timeout).
+    pub fn election_timeout(mut self, timeout: Duration) -> Self {
+        self.election_timeout = timeout;
         self
     }
 
@@ -345,7 +400,11 @@ impl Options {
     /// was picked automatically (and may therefore be retried on collision).
     pub(crate) fn fill_defaults(&mut self) -> Result<bool> {
         if self.startup_timeout.is_zero() {
-            self.startup_timeout = DEFAULT_STARTUP_TIMEOUT;
+            self.startup_timeout = if self.members() > 1 || self.shards > 0 {
+                DEFAULT_CLUSTER_STARTUP_TIMEOUT
+            } else {
+                DEFAULT_STARTUP_TIMEOUT
+            };
         }
         if self.download_timeout.is_zero() {
             self.download_timeout = mongobin::DEFAULT_DOWNLOAD_TIMEOUT;
@@ -432,16 +491,49 @@ impl Options {
         Ok(())
     }
 
-    pub(crate) fn get_or_download_bin_path(&self) -> Result<PathBuf> {
-        if let Some(bin) = &self.mongod_bin {
-            return Ok(bin.clone());
+    /// The mongod to run and, for a sharded cluster, the mongos next to it.
+    pub(crate) fn get_or_download_bin_paths(&self) -> Result<(PathBuf, Option<PathBuf>)> {
+        let sharded = self.shards > 0;
+        if let Some(mongod) = &self.mongod_bin {
+            let mongos = sharded.then(|| mongod.with_file_name("mongos"));
+            if let Some(mongos) = mongos.as_ref().filter(|m| !m.exists()) {
+                return Err(Error::Sharding(format!(
+                    "a sharded cluster needs mongos next to mongod_bin, but {} does not exist",
+                    mongos.display()
+                )));
+            }
+            return Ok((mongod.clone(), mongos));
         }
         let cache = self.cache_path.as_deref().expect("filled by fill_defaults");
         let url = self
             .download_url
             .as_deref()
             .expect("filled by fill_defaults");
-        mongobin::get_or_download_mongod(url, cache, self.download_timeout)
+        let names: &[&str] = if sharded {
+            &["mongod", "mongos"]
+        } else {
+            &["mongod"]
+        };
+        let dir = mongobin::get_or_download_binaries(url, cache, self.download_timeout, names)?;
+        Ok((dir.join("mongod"), sharded.then(|| dir.join("mongos"))))
+    }
+
+    /// [`election_timeout`](Self::election_timeout) with its default applied.
+    pub(crate) fn effective_election_timeout(&self) -> Duration {
+        if self.election_timeout.is_zero() {
+            DEFAULT_ELECTION_TIMEOUT
+        } else {
+            self.election_timeout
+        }
+    }
+
+    /// The members of each replica set.
+    pub(crate) fn members(&self) -> u32 {
+        if self.replica_set || self.shards > 0 {
+            self.replica_set_members.max(1)
+        } else {
+            1
+        }
     }
 }
 

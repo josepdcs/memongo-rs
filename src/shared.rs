@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread;
+use std::time::Duration;
 
 use crate::error::{Error, Result};
 use crate::options::{self, Options};
@@ -24,6 +25,10 @@ use tracing::warn;
 struct Key {
     mongo_version: String,
     replica_set: bool,
+    members: u32,
+    shards: u32,
+    /// `None` with a single member, which it does not affect.
+    election_timeout: Option<Duration>,
     auth: bool,
     extra_args: Vec<String>,
     storage_engine: Option<String>,
@@ -47,12 +52,17 @@ impl Key {
         let local = r.mongod_bin.is_some();
         // A download URL already includes the mirror; partial versions have
         // no URL yet.
+        let members = r.members();
+        let election_timeout = (members > 1).then(|| r.effective_election_timeout());
         let mirror = r
             .download_mirror
             .filter(|_| !local && r.download_url.is_none());
         Key {
             mongo_version: r.mongo_version,
             replica_set: r.replica_set,
+            members,
+            shards: r.shards,
+            election_timeout,
             auth: r.auth,
             extra_args: r.extra_args,
             storage_engine: r.storage_engine,
@@ -319,7 +329,7 @@ pub fn shared(version: &str) -> Result<&'static Server> {
 
 /// Like [`shared`], but accepts options.
 ///
-/// Callers passing the same configuration (version, replica set, auth,
+/// Callers passing the same configuration (version, topology, auth,
 /// port, binary source (including the download mirror), cache and fixtures
 /// paths, including the environment variables
 /// they default to) share a server; a different configuration gets its own
@@ -452,6 +462,21 @@ mod tests {
 
         let err = waited.wait().unwrap_err();
         assert_eq!(err.to_string(), "mongod startup failed: attempt A");
+    }
+
+    #[test]
+    fn key_includes_election_timeouts_of_multi_member_sets_only() {
+        let key = |o: Options| key_with(&[], &o);
+        let single = Options::new("8.0.4").mongod_bin("/m");
+        let slow = Duration::from_secs(5);
+        assert_eq!(
+            key(single.clone()),
+            key(single.clone().election_timeout(slow))
+        );
+        let set = single.replica_set_members(3);
+        assert_ne!(key(set.clone()), key(set.clone().election_timeout(slow)));
+        let default = Duration::from_secs(2);
+        assert_eq!(key(set.clone()), key(set.election_timeout(default)));
     }
 
     #[test]

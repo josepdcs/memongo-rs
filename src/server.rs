@@ -15,6 +15,7 @@ use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process, waitid};
 use tracing::field::Empty;
 use tracing::{Span, debug, info, info_span, warn};
 
+use crate::cluster::{MAX_MEMBERS, add_shards, find_primary, init_replica_set};
 use crate::error::{Error, Result};
 use crate::fixtures;
 use crate::monitor;
@@ -24,21 +25,28 @@ use crate::trace::{MONGOD_TARGET, TARGET, with_dispatcher};
 use crate::wire::{CommandError, Connection};
 
 const REPLICA_SET_NAME: &str = "rs0";
+const CONFIG_SET_NAME: &str = "configRepl";
 const AUTH_NEEDS_ROOT_USER: &str = "loading fixtures with auth needs Options::root_user";
 const PORT_ATTEMPTS: usize = 3;
+/// How long loading fixtures waits for a primary, e.g. during a failover.
+const PRIMARY_TIMEOUT: Duration = Duration::from_secs(30);
 const STARTUP_OUTPUT_LINES: usize = 20;
 /// Longest grace period between SIGTERM and SIGKILL when a server is dropped.
 const DROP_GRACE: Duration = Duration::from_millis(500);
 
-/// A running MongoDB server. The server is stopped and its data removed when
-/// the value is dropped, or earlier by calling [`Server::stop`].
+/// A running MongoDB server: a standalone mongod, a replica set or a sharded
+/// cluster. It is stopped and its data removed when the value is dropped, or
+/// earlier by calling [`Server::stop`].
 #[derive(Debug)]
 #[must_use = "the server is stopped as soon as the `Server` is dropped"]
 pub struct Server {
     /// Behind a mutex so that a shared `&'static Server` can check and
     /// release its processes and files without being dropped.
     procs: Mutex<Processes>,
+    /// Where clients connect: the first member's port, or the mongos'.
     port: u16,
+    /// The ports in the URI: every replica set member, or the mongos.
+    hosts: Vec<u16>,
     replica_set: Option<String>,
     version: Option<String>,
     credentials: Option<Credentials>,
@@ -62,13 +70,26 @@ impl fmt::Debug for Credentials {
 /// What [`Server::shutdown`] has to stop or remove.
 #[derive(Debug, Default)]
 struct Processes {
+    /// Config server, shards and mongos, in this order, if sharded.
+    nodes: Vec<Node>,
+    keyfile: Option<PathBuf>,
+}
+
+/// One mongod or mongos process.
+#[derive(Debug, Default)]
+struct Node {
+    port: u16,
+    /// Nodes of one replica set (or the mongos alone) share a group, which
+    /// works while a majority of its `group_size` nodes run.
+    group: u32,
+    group_size: u32,
+    mongos: bool,
     child: Option<Child>,
     watcher: Option<Child>,
     /// The watcher cleans up when this pipe is closed, i.e. when this
     /// process exits; see [`monitor::run_monitor`].
     watcher_pipe: Option<ChildStdin>,
     db_dir: Option<PathBuf>,
-    keyfile: Option<PathBuf>,
 }
 
 /// Runs a MongoDB server of the given version (e.g. `"8.0.4"`) with default
@@ -200,6 +221,18 @@ pub(crate) fn start_blocking(mut opts: Options) -> Result<Server> {
     );
     let _entered = span.enter();
 
+    if opts.members() > MAX_MEMBERS {
+        return Err(Error::Replica(format!(
+            "a replica set takes up to {MAX_MEMBERS} members, not {}",
+            opts.members()
+        )));
+    }
+    if opts.shards > 0 && opts.auth && opts.root_user.is_none() {
+        return Err(Error::Sharding(
+            "a sharded cluster with auth needs Options::root_user".into(),
+        ));
+    }
+
     // Read before anything else (even resolving the version, which may need
     // the network), so that mistakes are reported early.
     if opts.fixtures.is_some() && (opts.auth && opts.root_user.is_none()) {
@@ -219,7 +252,7 @@ pub(crate) fn start_blocking(mut opts: Options) -> Result<Server> {
     }
     info!(target: TARGET, "Starting MongoDB with options {opts:?}");
 
-    let bin_path = opts.get_or_download_bin_path()?;
+    let (bin_path, mongos_path) = opts.get_or_download_bin_paths()?;
     debug!(target: TARGET, "Using binary {}", bin_path.display());
 
     // Everything after acquiring the binary shares the startup budget:
@@ -245,30 +278,17 @@ pub(crate) fn start_blocking(mut opts: Options) -> Result<Server> {
         }
     }
 
-    let mut attempt = 1;
-    loop {
-        match launch(&opts, &bin_path, deadline) {
-            Err(Error::Startup(msg))
-                if auto_port && is_addr_in_use(&msg) && attempt < PORT_ATTEMPTS =>
-            {
-                attempt += 1;
-                opts.port = crate::options::get_free_port().map_err(Error::FreePort)?;
-                span.record("port", opts.port);
-                warn!(
-                    target: TARGET,
-                    "port was taken before mongod could bind it; retrying on port {}",
-                    opts.port
-                );
-            }
-            r => {
-                let server = r?;
-                if let Some(fixtures) = &fixtures {
-                    fixtures::load(server.port, server.credentials(), fixtures)?;
-                }
-                return Ok(server);
-            }
-        }
+    let server = launch(
+        &opts,
+        &bin_path,
+        mongos_path.as_deref(),
+        auto_port,
+        deadline,
+    )?;
+    if let Some(fixtures) = &fixtures {
+        fixtures::load(server.primary(deadline)?, server.credentials(), fixtures)?;
     }
+    Ok(server)
 }
 
 /// Runs `mongod --version` and extracts `x.y.z` from `db version vx.y.z`,
@@ -328,124 +348,343 @@ fn is_addr_in_use(msg: &str) -> bool {
     msg.starts_with(ADDR_IN_USE)
 }
 
-fn launch(opts: &Options, bin_path: &Path, deadline: Instant) -> Result<Server> {
-    // Even the ephemeralForTest engine needs a dbpath.
-    let db_dir = tempfile::Builder::new()
-        .prefix("memongo-")
-        .tempdir()?
-        .keep();
+fn launch(
+    opts: &Options,
+    bin_path: &Path,
+    mongos_path: Option<&Path>,
+    auto_port: bool,
+    deadline: Instant,
+) -> Result<Server> {
+    let members = opts.members();
+    let election = opts.effective_election_timeout();
+    let auth = opts.auth || opts.root_user.is_some();
 
-    let mut engine = "ephemeralForTest";
-    let mut args: Vec<String> = vec![
-        "--dbpath".into(),
-        db_dir.to_string_lossy().into_owned(),
-        "--port".into(),
-        opts.port.to_string(),
-    ];
-    if opts.replica_set {
-        engine = "wiredTiger";
-        args.extend(["--replSet".into(), REPLICA_SET_NAME.into()]);
-    } else if wiredtiger_only(&opts.mongo_version) {
-        engine = "wiredTiger";
-    }
-    if engine == "wiredTiger" {
-        args.extend(["--bind_ip".into(), "localhost".into()]);
-    }
-
-    let mut keyfile = None;
-    if let Some(e) = &opts.storage_engine {
-        engine = e;
-    }
-    if opts.auth || opts.root_user.is_some() {
-        args.push("--auth".into());
-        // A keyfile is required when auth and a replica set are combined
-        if opts.replica_set {
-            // Ephemeral test database: a fixed key is fine here. For real
-            // deployments follow MongoDB's keyfile documentation.
-            let path = db_dir.with_extension("keyfile");
-            if let Err(e) = write_keyfile(&path) {
-                let _ = fs::remove_dir_all(&db_dir);
-                return Err(e.into());
-            }
-            args.extend(["--keyFile".into(), path.to_string_lossy().into_owned()]);
-            keyfile = Some(path);
-        }
-    }
-    args.extend(["--storageEngine".into(), engine.into()]);
-    args.extend(opts.extra_args.iter().cloned());
-
-    debug!(target: TARGET, "Starting mongod with args {args:?}");
-    let child = spawn(
-        Command::new(bin_path)
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped()),
-    );
-
-    // From here on, dropping `server` stops mongod and removes its files.
+    // From here on, dropping `server` stops its processes and removes their
+    // files.
     let mut server = Server {
-        procs: Mutex::new(Processes {
-            db_dir: Some(db_dir),
-            keyfile,
-            ..Default::default()
-        }),
+        procs: Mutex::default(),
         port: opts.port,
+        hosts: Vec::new(),
         replica_set: None,
         credentials: None,
-        auth: opts.auth || opts.root_user.is_some(),
+        auth,
         shutdown_timeout: opts.shutdown_timeout,
         version: crate::mongobin::catalog::is_exact(&opts.mongo_version)
             .then(|| opts.mongo_version.clone()),
     };
-    let procs = server
-        .procs
-        .get_mut()
-        .unwrap_or_else(PoisonError::into_inner);
-    let child = procs.child.insert(
-        child.map_err(|e| Error::Startup(format!("error running {}: {e}", bin_path.display())))?,
-    );
 
-    // Install the watcher first, before running any other code (a subscriber
-    // can block): it kills mongod and removes its files if this process
-    // dies, so mongod isn't reparented under init and no data is left behind.
-    let mut cleanup: Vec<&Path> = procs.db_dir.iter().map(PathBuf::as_path).collect();
-    cleanup.extend(procs.keyfile.as_deref());
-    let (watcher, pipe) = monitor::run_monitor(child.id(), opts.shutdown_timeout, &cleanup)?;
-    procs.watcher = Some(watcher);
-    procs.watcher_pipe = Some(pipe);
+    // A keyfile is required when auth and a replica set are combined; it also
+    // authenticates the members of a sharded cluster to each other.
+    let mut keyfile = None;
+    if auth && (opts.replica_set || opts.shards > 0) {
+        // Ephemeral test database: a fixed key is fine here. For real
+        // deployments follow MongoDB's keyfile documentation.
+        let path = tempfile::Builder::new()
+            .prefix("memongo-")
+            .suffix(".keyfile")
+            .tempfile()?
+            .into_temp_path()
+            .keep()
+            .map_err(|e| Error::Io(e.error))?;
+        server.procs_mut().keyfile = Some(path.clone());
+        write_keyfile(&path)?;
+        keyfile = Some(path.to_string_lossy().into_owned());
+    }
 
-    let (tx, rx) = mpsc::channel();
-    // Not a child of the startup span: the readers live as long as mongod.
-    let output_span = info_span!(target: MONGOD_TARGET, parent: None, "mongod", port = opts.port);
-    spawn_stdout_handler(child.stdout.take().expect("piped"), output_span.clone(), tx);
-    spawn_stderr_handler(child.stderr.take().expect("piped"), output_span);
-    debug!(target: TARGET, "Started mongod and its watcher; waiting for its port number");
-    let startup = Instant::now();
-
-    server.port = match rx.recv_timeout(deadline.saturating_duration_since(startup)) {
-        Ok(Startup::Port(p)) => p,
-        Ok(Startup::Failed(msg)) => return Err(Error::Startup(msg)),
-        Err(_) => return Err(Error::StartupTimeout),
+    let nodes = Nodes {
+        opts,
+        bin_path,
+        keyfile,
+        deadline,
     };
+    // Where clients connect takes the requested port; the rest any free one.
+    let client_port = (opts.port, auto_port);
 
-    debug!(
-        target: TARGET,
-        "mongod started up and reported a port number after {:?}",
-        startup.elapsed()
-    );
-
-    if opts.replica_set {
-        init_replica_set(server.port, deadline)?;
+    if let Some(mongos_path) = mongos_path {
+        let config = nodes.start_set(&mut server, CONFIG_SET_NAME, 0, Role::Config, None)?;
+        init_replica_set(CONFIG_SET_NAME, &config, true, election, deadline)?;
+        let mut shards = Vec::new();
+        for i in 0..opts.shards {
+            let name = format!("shard{i}");
+            let ports = nodes.start_set(&mut server, &name, i + 1, Role::Shard, None)?;
+            init_replica_set(&name, &ports, false, election, deadline)?;
+            shards.push((name, ports));
+        }
+        let port = nodes.start_mongos(
+            &mut server,
+            mongos_path,
+            &format!("{CONFIG_SET_NAME}/localhost:{}", config[0]),
+            opts.shards + 1,
+            client_port,
+        )?;
+        server.port = port;
+        server.hosts = vec![port];
+        server.create_root_user(port, opts, deadline)?;
+        add_shards(port, server.credentials(), &shards, deadline)?;
+        debug!(target: TARGET, "Started sharded cluster");
+    } else if opts.replica_set {
+        let ports = nodes.start_set(
+            &mut server,
+            REPLICA_SET_NAME,
+            0,
+            Role::Member,
+            Some(client_port),
+        )?;
+        let primary = init_replica_set(REPLICA_SET_NAME, &ports, false, election, deadline)?;
+        server.port = ports[0];
+        server.hosts = ports;
         server.replica_set = Some(REPLICA_SET_NAME.into());
         debug!(target: TARGET, "Started mongo replica");
-    }
-    if let Some((user, password)) = &opts.root_user {
-        create_root_user(server.port, user, password, deadline)?;
-        server.credentials = Some(Credentials(user.clone(), password.clone()));
-        debug!(target: TARGET, "Created root user");
+        server.create_root_user(primary, opts, deadline)?;
+    } else {
+        debug_assert_eq!(members, 1);
+        let port = nodes.start_mongod(&mut server, None, 0, Role::Member, client_port)?;
+        server.port = port;
+        server.hosts = vec![port];
+        server.create_root_user(port, opts, deadline)?;
     }
     Ok(server)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    /// A standalone or a plain replica set member.
+    Member,
+    Shard,
+    Config,
+}
+
+/// What every process of a server is started with.
+struct Nodes<'a> {
+    opts: &'a Options,
+    bin_path: &'a Path,
+    keyfile: Option<String>,
+    deadline: Instant,
+}
+
+impl Nodes<'_> {
+    /// Starts the members of the replica set `name` (the config server has
+    /// just one) and returns their ports. The first one listens on
+    /// `first_port`, if given.
+    fn start_set(
+        &self,
+        server: &mut Server,
+        name: &str,
+        group: u32,
+        role: Role,
+        first_port: Option<(u16, bool)>,
+    ) -> Result<Vec<u16>> {
+        let members = match role {
+            Role::Config => 1,
+            _ => self.opts.members(),
+        };
+        (0..members)
+            .map(|i| {
+                let port = match first_port {
+                    Some(port) if i == 0 => port,
+                    _ => (free_port()?, true),
+                };
+                self.start_mongod(server, Some(name), group, role, port)
+            })
+            .collect()
+    }
+
+    fn start_mongod(
+        &self,
+        server: &mut Server,
+        set: Option<&str>,
+        group: u32,
+        role: Role,
+        port: (u16, bool),
+    ) -> Result<u16> {
+        // The config server is internal: the user's choices are for the data.
+        let data = role != Role::Config;
+        let mut engine = "ephemeralForTest";
+        let mut args: Vec<String> = Vec::new();
+        if let Some(set) = set {
+            engine = "wiredTiger";
+            args.extend(["--replSet".into(), set.into()]);
+        } else if wiredtiger_only(&self.opts.mongo_version) {
+            engine = "wiredTiger";
+        }
+        match role {
+            Role::Member => {}
+            Role::Shard => args.push("--shardsvr".into()),
+            Role::Config => args.push("--configsvr".into()),
+        }
+        if engine == "wiredTiger" {
+            args.extend(["--bind_ip".into(), "localhost".into()]);
+        }
+        if let Some(e) = self.opts.storage_engine.as_deref().filter(|_| data) {
+            engine = e;
+        }
+        if server.auth {
+            args.push("--auth".into());
+        }
+        if let Some(keyfile) = &self.keyfile {
+            args.extend(["--keyFile".into(), keyfile.clone()]);
+        }
+        args.extend(["--storageEngine".into(), engine.into()]);
+        if data {
+            args.extend(self.opts.extra_args.iter().cloned());
+        }
+        let node = Node {
+            group,
+            group_size: match role {
+                Role::Config => 1,
+                _ => self.opts.members(),
+            },
+            ..Default::default()
+        };
+        self.start(server, node, self.bin_path, args, port)
+    }
+
+    fn start_mongos(
+        &self,
+        server: &mut Server,
+        bin_path: &Path,
+        config_db: &str,
+        group: u32,
+        port: (u16, bool),
+    ) -> Result<u16> {
+        let mut args: Vec<String> = vec![
+            "--configdb".into(),
+            config_db.into(),
+            "--bind_ip".into(),
+            "localhost".into(),
+        ];
+        if let Some(keyfile) = &self.keyfile {
+            args.extend(["--keyFile".into(), keyfile.clone()]);
+        }
+        let node = Node {
+            group,
+            group_size: 1,
+            mongos: true,
+            ..Default::default()
+        };
+        self.start(server, node, bin_path, args, port)
+    }
+
+    /// Starts `node`, retrying on another port if `port` was picked
+    /// automatically and taken meanwhile, and adds it to `server`.
+    fn start(
+        &self,
+        server: &mut Server,
+        node: Node,
+        bin_path: &Path,
+        args: Vec<String>,
+        (mut port, auto_port): (u16, bool),
+    ) -> Result<u16> {
+        let mut attempt = 1;
+        loop {
+            let group = (node.group, node.group_size, node.mongos);
+            match self.try_start(server, group, bin_path, &args, port) {
+                Err(Error::Startup(msg))
+                    if auto_port && is_addr_in_use(&msg) && attempt < PORT_ATTEMPTS =>
+                {
+                    attempt += 1;
+                    port = free_port()?;
+                    warn!(
+                        target: TARGET,
+                        "port was taken before mongod could bind it; retrying on port {port}"
+                    );
+                }
+                r => return r,
+            }
+        }
+    }
+
+    fn try_start(
+        &self,
+        server: &mut Server,
+        (group, group_size, mongos): (u32, u32, bool),
+        bin_path: &Path,
+        args: &[String],
+        port: u16,
+    ) -> Result<u16> {
+        let shutdown_timeout = server.shutdown_timeout;
+        let mut node = Node {
+            port,
+            group,
+            group_size,
+            mongos,
+            ..Default::default()
+        };
+        let mut all_args = Vec::new();
+        if !mongos {
+            // Even the ephemeralForTest engine needs a dbpath.
+            let db_dir = tempfile::Builder::new()
+                .prefix("memongo-")
+                .tempdir()?
+                .keep();
+            all_args.extend(["--dbpath".into(), db_dir.to_string_lossy().into_owned()]);
+            node.db_dir = Some(db_dir);
+        }
+        all_args.extend(["--port".into(), port.to_string()]);
+        all_args.extend_from_slice(args);
+
+        debug!(target: TARGET, "Starting {} with args {all_args:?}", bin_path.display());
+        let child = spawn(
+            Command::new(bin_path)
+                .args(&all_args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        );
+        let procs = server.procs_mut();
+        let keyfile = procs.keyfile.clone();
+        // Owned by the server from here on, so that errors clean it up.
+        procs.nodes.push(node);
+        let node = procs.nodes.last_mut().expect("just pushed");
+        let child =
+            node.child.insert(child.map_err(|e| {
+                Error::Startup(format!("error running {}: {e}", bin_path.display()))
+            })?);
+
+        // Install the watcher first, before running any other code (a
+        // subscriber can block): it stops the process and removes its files
+        // if this one dies, so it isn't reparented under init and no data is
+        // left behind.
+        let mut cleanup: Vec<&Path> = node.db_dir.iter().map(PathBuf::as_path).collect();
+        cleanup.extend(keyfile.as_deref());
+        let (watcher, pipe) = monitor::run_monitor(child.id(), shutdown_timeout, &cleanup)?;
+        node.watcher = Some(watcher);
+        node.watcher_pipe = Some(pipe);
+
+        let (tx, rx) = mpsc::channel();
+        // Not a child of the startup span: the readers live as long as mongod.
+        let output_span = info_span!(target: MONGOD_TARGET, parent: None, "mongod", port);
+        spawn_stdout_handler(child.stdout.take().expect("piped"), output_span.clone(), tx);
+        spawn_stderr_handler(child.stderr.take().expect("piped"), output_span);
+        debug!(target: TARGET, "Started mongod and its watcher; waiting for its port number");
+        let startup = Instant::now();
+
+        let result = match rx.recv_timeout(self.deadline.saturating_duration_since(startup)) {
+            Ok(Startup::Port(p)) => Ok(p),
+            Ok(Startup::Failed(msg)) => Err(Error::Startup(msg)),
+            Err(_) => Err(Error::StartupTimeout),
+        };
+        match result {
+            Ok(port) => {
+                node.port = port;
+                debug!(
+                    target: TARGET,
+                    "mongod started up and reported a port number after {:?}",
+                    startup.elapsed()
+                );
+                Ok(port)
+            }
+            Err(e) => {
+                let failed = procs.nodes.pop().expect("pushed above");
+                release(vec![failed], shutdown_timeout.min(DROP_GRACE));
+                Err(e)
+            }
+        }
+    }
+}
+
+fn free_port() -> Result<u16> {
+    crate::options::get_free_port().map_err(Error::FreePort)
 }
 
 fn write_keyfile(path: &Path) -> std::io::Result<()> {
@@ -483,63 +722,6 @@ fn create_root_user(port: u16, user: &str, password: &str, deadline: Instant) ->
     Ok(())
 }
 
-/// Initiates a single-node replica set and waits until the node is a
-/// writable primary, giving up at `deadline`.
-fn init_replica_set(port: u16, deadline: Instant) -> Result<()> {
-    let fail = |what: &str, e: CommandError| {
-        warn!(target: TARGET, "error while {what}: {e}");
-        match e {
-            CommandError::Timeout => Error::StartupTimeout,
-            e => Error::Replica(format!("{what}: {e}")),
-        }
-    };
-    let connect = || {
-        Connection::open(port, deadline).map_err(|e| fail("connecting to localhost database", e))
-    };
-    let mut admin = connect()?;
-    admin
-        .run("admin", doc! { "ping": 1 })
-        .map_err(|e| fail("pinging localhost database", e))?;
-    // Name the member `localhost` explicitly: mongod would otherwise use the
-    // machine's hostname, which may not resolve or may point at an address
-    // mongod is not bound to, breaking replica set discovery in clients.
-    let config = doc! {
-        "_id": REPLICA_SET_NAME,
-        "members": [{ "_id": 0, "host": format!("localhost:{port}") }],
-    };
-    admin
-        .run("admin", doc! { "replSetInitiate": config })
-        .map_err(|e| fail("initiating replica set", e))?;
-
-    loop {
-        match is_writable_primary(&mut admin) {
-            Ok(true) => return Ok(()),
-            Ok(false) => {}
-            // mongod 4.0 may close connections when its state changes.
-            Err(CommandError::Io(_)) => admin = connect()?,
-            Err(e) => return Err(fail("waiting for the replica set primary", e)),
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-}
-
-/// Uses `hello`, falling back to the legacy `isMaster` on servers that lack
-/// it (e.g. 4.4.0 and 4.4.1; `hello` was backported only to later patches).
-fn is_writable_primary(admin: &mut Connection) -> std::result::Result<bool, CommandError> {
-    const COMMAND_NOT_FOUND: i32 = 59;
-    match admin.run("admin", doc! { "hello": 1 }) {
-        Ok(reply) => Ok(reply.get_bool("isWritablePrimary").unwrap_or(false)),
-        Err(CommandError::Server {
-            code: COMMAND_NOT_FOUND,
-            ..
-        }) => {
-            let reply = admin.run("admin", doc! { "isMaster": 1 })?;
-            Ok(reply.get_bool("ismaster").unwrap_or(false))
-        }
-        Err(e) => Err(e),
-    }
-}
-
 /// Encodes everything but RFC 3986 unreserved characters, `%` included.
 fn percent_encode(s: &str) -> String {
     s.bytes()
@@ -553,14 +735,39 @@ fn percent_encode(s: &str) -> String {
 }
 
 impl Server {
-    /// The port the server is listening on.
+    /// The port clients connect to: that of mongod, of the first replica set
+    /// member or of `mongos`.
     pub fn port(&self) -> u16 {
         self.port
     }
 
     /// A `mongodb://` URI to connect to, e.g. `mongodb://localhost:27017`.
+    /// With several replica set members it lists them all:
+    /// `mongodb://localhost:1,localhost:2,localhost:3/?replicaSet=rs0`.
     pub fn uri(&self) -> String {
-        format!("mongodb://localhost:{}", self.port)
+        match self.set_param() {
+            Some(set) => format!("mongodb://{}/?{set}", self.authority()),
+            None => format!("mongodb://{}", self.authority()),
+        }
+    }
+
+    fn authority(&self) -> String {
+        if self.hosts.len() < 2 {
+            return format!("localhost:{}", self.port);
+        }
+        let hosts: Vec<String> = self
+            .hosts
+            .iter()
+            .map(|p| format!("localhost:{p}"))
+            .collect();
+        hosts.join(",")
+    }
+
+    /// Needed in URIs listing several members, so that drivers treat them as
+    /// one replica set.
+    fn set_param(&self) -> Option<String> {
+        let set = self.replica_set.as_ref().filter(|_| self.hosts.len() > 1);
+        set.map(|name| format!("replicaSet={name}"))
     }
 
     /// The `(username, password)` of the root user created with
@@ -579,18 +786,26 @@ impl Server {
         let Some((user, password)) = self.credentials() else {
             return self.uri();
         };
-        format!(
-            "mongodb://{}:{}@localhost:{}/?authSource=admin",
+        let uri = format!(
+            "mongodb://{}:{}@{}/?authSource=admin",
             percent_encode(user),
             percent_encode(password),
-            self.port
-        )
+            self.authority()
+        );
+        match self.set_param() {
+            Some(set) => format!("{uri}&{set}"),
+            None => uri,
+        }
     }
 
     /// A `mongodb://` URI with a random database name, e.g.
     /// `mongodb://localhost:1234/somerandomname`.
     pub fn uri_with_random_db(&self) -> String {
-        format!("mongodb://localhost:{}/{}", self.port, random_database())
+        let uri = format!("mongodb://{}/{}", self.authority(), random_database());
+        match self.set_param() {
+            Some(set) => format!("{uri}?{set}"),
+            None => uri,
+        }
     }
 
     /// The exact MongoDB version running, e.g. `"8.0.4"`: the requested
@@ -642,42 +857,81 @@ impl Server {
         if self.auth && self.credentials.is_none() {
             return Err(Error::Fixture(AUTH_NEEDS_ROOT_USER.into()));
         }
-        fixtures::load(self.port, self.credentials(), &fixtures)
+        let primary = self
+            .primary(Instant::now() + PRIMARY_TIMEOUT)
+            .map_err(|e| Error::Fixture(e.to_string()))?;
+        fixtures::load(primary, self.credentials(), &fixtures)
     }
 
-    /// The replica set name (`"rs0"`) if the server runs as a replica set.
+    /// The replica set name (`"rs0"`) if the server runs as a replica set
+    /// (not a sharded cluster).
     pub fn replica_set(&self) -> Option<&str> {
         self.replica_set.as_deref()
     }
 
-    /// Whether mongod is still running: `false` once [`stop`](Self::stop)
-    /// was called or if mongod exited on its own (e.g. it crashed). In the
-    /// latter case its data directory is removed right away.
+    /// Whether the server is still running: `false` once
+    /// [`stop`](Self::stop) was called or if it failed, i.e. mongod or mongos
+    /// exited on its own (e.g. it crashed) or a replica set lost the majority
+    /// of its members. The data of exited processes is removed right away, and
+    /// after a failure everything is stopped and removed.
     pub fn is_running(&self) -> bool {
         let mut procs = self.procs();
-        let Some(child) = procs.child.as_mut() else {
+        if procs.nodes.is_empty() {
             return false;
-        };
-        if matches!(child.try_wait(), Ok(None)) {
+        }
+        // `try_wait` reaps the exited ones.
+        let mut dead = Vec::new();
+        let mut alive = Vec::new();
+        for mut node in std::mem::take(&mut procs.nodes) {
+            let status = node.child.as_mut().map(Child::try_wait);
+            match status {
+                Some(Ok(None)) => alive.push(node),
+                _ => dead.push(node),
+            }
+        }
+        procs.nodes = alive;
+        if dead.is_empty() {
             return true;
         }
-        // mongod exited and `try_wait` reaped it, so its PID may be reused:
-        // disarm the watcher, which would otherwise kill that PID when this
-        // process exits, and release everything else.
-        let dead = std::mem::take(&mut *procs);
+        let healthy = dead.iter().all(|d| {
+            let left = procs.nodes.iter().filter(|n| n.group == d.group).count();
+            left * 2 > d.group_size as usize
+        });
+        let rest = (!healthy).then(|| std::mem::take(&mut *procs));
         drop(procs);
+        // Their PIDs may be reused now: disarm their watchers, which would
+        // otherwise kill those PIDs when this process exits.
         release(dead, Duration::ZERO);
-        false
+        match rest {
+            Some(rest) => {
+                release_all(rest, Duration::ZERO);
+                false
+            }
+            None => true,
+        }
     }
 
-    /// The OS process id of `mongod`, or `None` once stopped.
+    /// The OS process id of `mongod` (of the first member of a replica set,
+    /// or of `mongos` if sharded), or `None` once stopped.
     pub fn pid(&self) -> Option<u32> {
-        self.procs().child.as_ref().map(Child::id)
+        let procs = self.procs();
+        let node = procs.nodes.iter().find(|n| n.mongos);
+        node.or_else(|| procs.nodes.first())?
+            .child
+            .as_ref()
+            .map(Child::id)
+    }
+
+    /// The OS process ids of every process of the server.
+    pub fn pids(&self) -> Vec<u32> {
+        let procs = self.procs();
+        let children = procs.nodes.iter().filter_map(|n| n.child.as_ref());
+        children.map(Child::id).collect()
     }
 
     /// Stops the mongo server and removes its data. Safe to call repeatedly.
     ///
-    /// mongod gets `SIGTERM` and is killed with `SIGKILL` if it is still
+    /// Its processes get `SIGTERM` and are killed with `SIGKILL` if still
     /// running after [`Options::shutdown_timeout`]. Dropping the server does
     /// the same, but waits 500 ms at most.
     pub fn stop(&mut self) {
@@ -688,84 +942,125 @@ impl Server {
         self.procs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn procs_mut(&mut self) -> &mut Processes {
+        self.procs.get_mut().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The port of the process that takes writes, waiting until `deadline`
+    /// for a replica set to have a primary.
+    fn primary(&self, deadline: Instant) -> Result<u16> {
+        if self.hosts.len() < 2 {
+            return Ok(self.port);
+        }
+        find_primary(&self.hosts, deadline)
+            .ok_or_else(|| Error::Replica("the replica set has no primary".into()))
+    }
+
+    /// Creates the root user of `opts`, if any, through `port`.
+    fn create_root_user(&mut self, port: u16, opts: &Options, deadline: Instant) -> Result<()> {
+        if let Some((user, password)) = &opts.root_user {
+            create_root_user(port, user, password, deadline)?;
+            self.credentials = Some(Credentials(user.clone(), password.clone()));
+            debug!(target: TARGET, "Created root user");
+        }
+        Ok(())
+    }
+
     /// [`stop`](Self::stop) through a shared reference, for shared servers
     /// that are never dropped.
     pub(crate) fn shutdown(&self, grace: Duration) {
         // Take everything and release the lock before running the subscriber
         // (user code) and blocking on the processes.
         let procs = std::mem::take(&mut *self.procs());
-        if let Some(c) = &procs.child {
-            debug!(target: TARGET, port = self.port, "Stopping mongod (pid {})", c.id());
+        for node in &procs.nodes {
+            if let Some(c) = &node.child {
+                debug!(target: TARGET, port = node.port, "Stopping mongod (pid {})", c.id());
+            }
         }
-        release(procs, grace);
+        release_all(procs, grace);
     }
 }
 
-/// Sends SIGTERM to `child` and waits up to `grace` for it to exit, without
-/// reaping it: its PID stays reserved, so the watcher can remain armed in case
-/// this process dies meanwhile. Returns `false` if it is still running.
-fn terminate(child: &Child, grace: Duration) -> bool {
-    let pid = Pid::from_child(child);
+/// Sends SIGTERM to `child` unless it already exited. Neither this nor
+/// [`wait_exit`] reaps it: its PID stays reserved, so the watcher can remain
+/// armed in case this process dies meanwhile.
+fn terminate(child: &Child) {
+    if !has_exited(child) {
+        // If this fails, the grace period runs out and it is killed.
+        let _ = kill_process(Pid::from_child(child), Signal::TERM);
+    }
+}
+
+fn has_exited(child: &Child) -> bool {
     let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
     // An error means there is no such child left to wait for.
-    let exited = || !matches!(waitid(WaitId::Pid(pid), options), Ok(None));
-    if exited() {
-        return true;
-    }
-    if kill_process(pid, Signal::TERM).is_err() {
-        return false;
-    }
-    let start = Instant::now();
-    while start.elapsed() < grace {
-        if exited() {
+    !matches!(
+        waitid(WaitId::Pid(Pid::from_child(child)), options),
+        Ok(None)
+    )
+}
+
+/// Waits until `deadline` for `child` to exit. Returns `false` if it is still
+/// running.
+fn wait_exit(child: &Child, deadline: Instant) -> bool {
+    while Instant::now() < deadline {
+        if has_exited(child) {
             return true;
         }
         thread::sleep(Duration::from_millis(10));
     }
-    exited()
+    has_exited(child)
 }
 
-/// Stops mongod and the watcher and removes the files. mongod is given `grace`
-/// to exit after SIGTERM before being killed (no SIGTERM if zero). The watcher
-/// is stopped before mongod is reaped: after that its PID may be reused, and
+/// Stops the processes and their watchers. They are given `grace` to exit
+/// after SIGTERM before being killed (no SIGTERM if zero). Each watcher is
+/// stopped before its process is reaped: after that the PID may be reused, and
 /// the watcher must not be left able to signal it.
-fn release(procs: Processes, grace: Duration) {
-    let Processes {
-        child,
-        watcher,
-        watcher_pipe,
-        db_dir,
-        keyfile,
-    } = procs;
+fn release(mut nodes: Vec<Node>, grace: Duration) {
+    if !grace.is_zero() {
+        // All at once, the mongos (the last one) first.
+        for child in nodes.iter().rev().filter_map(|n| n.child.as_ref()) {
+            terminate(child);
+        }
+        let deadline = Instant::now() + grace;
+        for child in nodes.iter().filter_map(|n| n.child.as_ref()) {
+            if !wait_exit(child, deadline) {
+                debug!(target: TARGET, "mongod still running {grace:?} after SIGTERM; killing it");
+            }
+        }
+    }
     let kill = |name: &str, p: &mut Child| {
         if let Err(e) = p.kill() {
             warn!(target: TARGET, "error stopping {name} process: {e}");
         }
     };
-    let mut child = child;
-    if let Some(c) = &mut child {
-        if !grace.is_zero() && !terminate(c, grace) {
-            debug!(target: TARGET, "mongod still running {grace:?} after SIGTERM; killing it");
+    // No-op if they already exited. Does not reap.
+    for child in nodes.iter_mut().filter_map(|n| n.child.as_mut()) {
+        kill("mongod", child);
+    }
+    for node in nodes {
+        // Always reap, even if kill failed because it already exited.
+        if let Some(mut w) = node.watcher {
+            kill("watcher", &mut w);
+            let _ = w.wait();
         }
-        // No-op if it already exited. Does not reap.
-        kill("mongod", c);
+        if let Some(mut c) = node.child {
+            let _ = c.wait();
+        }
+        // Closing the pipe would trigger the watcher, which is gone by now.
+        drop(node.watcher_pipe);
+        if let Some(dir) = node.db_dir
+            && let Err(e) = fs::remove_dir_all(dir)
+        {
+            warn!(target: TARGET, "error removing data directory: {e}");
+        }
     }
-    // Always reap, even if kill failed because it already exited.
-    if let Some(mut w) = watcher {
-        kill("watcher", &mut w);
-        let _ = w.wait();
-    }
-    if let Some(mut c) = child {
-        let _ = c.wait();
-    }
-    // Closing the pipe would trigger the watcher, which is gone by now.
-    drop(watcher_pipe);
-    if let Some(dir) = db_dir
-        && let Err(e) = fs::remove_dir_all(dir)
-    {
-        warn!(target: TARGET, "error removing data directory: {e}");
-    }
-    if let Some(k) = keyfile {
+}
+
+/// [`release`]s every process and removes the keyfile.
+fn release_all(procs: Processes, grace: Duration) {
+    release(procs.nodes, grace);
+    if let Some(k) = procs.keyfile {
         let _ = fs::remove_file(k);
     }
 }
@@ -966,40 +1261,6 @@ mod tests {
         assert!(classify("something unrelated").is_none());
     }
 
-    #[test]
-    fn initiates_a_replica_set_falling_back_to_is_master() {
-        // Like MongoDB 4.4.0: no `hello`, and primary only after a while.
-        let polls = std::sync::atomic::AtomicUsize::new(0);
-        let (port, received) = crate::wire::tests::fake_server(move |c| {
-            Some(if c.contains_key("hello") {
-                doc! { "ok": 0.0, "code": 59, "errmsg": "no such command" }
-            } else if c.contains_key("isMaster") {
-                let n = polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                doc! { "ok": 1.0, "ismaster": n > 0 }
-            } else {
-                doc! { "ok": 1.0 }
-            })
-        });
-        init_replica_set(port, Instant::now() + Duration::from_secs(5)).unwrap();
-        let commands: Vec<String> = received
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|c| c.keys().next().cloned())
-            .collect();
-        assert_eq!(
-            commands,
-            [
-                "ping",
-                "replSetInitiate",
-                "hello",
-                "isMaster",
-                "hello",
-                "isMaster"
-            ]
-        );
-    }
-
     #[cfg(unix)]
     mod with_fake_mongod {
         use super::super::*;
@@ -1037,7 +1298,7 @@ mod tests {
                 s.uri_with_random_db()
                     .starts_with("mongodb://localhost:4242/")
             );
-            let dir = s.procs().db_dir.clone().unwrap();
+            let dir = s.procs().nodes[0].db_dir.clone().unwrap();
             assert!(dir.exists());
             s.stop();
             assert!(!dir.exists());
@@ -1208,8 +1469,11 @@ mod tests {
             let s = start_with_options(opts(bin)).unwrap();
             assert!(s.is_running());
             let (watcher_pid, db_dir) = {
-                let p = s.procs();
-                (p.watcher.as_ref().unwrap().id(), p.db_dir.clone().unwrap())
+                let node = &s.procs().nodes[0];
+                (
+                    node.watcher.as_ref().unwrap().id(),
+                    node.db_dir.clone().unwrap(),
+                )
             };
             let deadline = Instant::now() + Duration::from_secs(5);
             while s.is_running() && Instant::now() < deadline {
@@ -1331,6 +1595,63 @@ mod tests {
                 // Killed and reaped.
                 assert!(rustix::process::test_kill_process(pid).is_err());
             }
+        }
+
+        #[test]
+        fn uris_list_every_member() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = fake_args_mongod(dir.path(), "db version v7.0.14");
+            let mut s = start_with_options(opts(bin)).unwrap();
+            s.hosts = vec![1, 2, 3];
+            s.replica_set = Some("rs0".into());
+            let hosts = "localhost:1,localhost:2,localhost:3";
+            assert_eq!(s.uri(), format!("mongodb://{hosts}/?replicaSet=rs0"));
+            let uri = s.uri_with_random_db();
+            let db = uri
+                .strip_prefix(&format!("mongodb://{hosts}/"))
+                .and_then(|u| u.strip_suffix("?replicaSet=rs0"));
+            assert!(db.is_some_and(|db| !db.is_empty()), "{uri}");
+            s.credentials = Some(Credentials("u".into(), "p".into()));
+            assert_eq!(
+                s.uri_with_credentials(),
+                format!("mongodb://u:p@{hosts}/?authSource=admin&replicaSet=rs0")
+            );
+        }
+
+        #[test]
+        fn a_member_failing_to_start_stops_the_others() {
+            let dir = tempfile::tempdir().unwrap();
+            // The third process exits; the others report they are ready.
+            let bin = raw_script(
+                dir.path(),
+                &format!(
+                    "cd {}\nfor n in 1 2 3; do mkdir $n 2>/dev/null && break; done\n\
+                     [ $n = 3 ] && exit 1\necho $$ > $n/pid; echo \"$2\" > $n/dbpath\n\
+                     echo 'waiting for connections on port 4141'\nexec sleep 30",
+                    dir.path().display()
+                ),
+            );
+            let mut o = opts(bin).replica_set_members(3);
+            o.mongo_version = "7.0.14".into();
+            let err = start_with_options(o).unwrap_err();
+            assert!(err.to_string().contains("exited before startup"), "{err}");
+            for n in ["1", "2"] {
+                let read = |f: &str| fs::read_to_string(dir.path().join(n).join(f)).unwrap();
+                let pid = Pid::from_raw(read("pid").trim().parse().unwrap()).unwrap();
+                assert!(rustix::process::test_kill_process(pid).is_err());
+                assert!(!Path::new(read("dbpath").trim()).exists());
+            }
+        }
+
+        #[test]
+        fn rejects_topologies_mongod_cannot_run() {
+            let opts = || opts("/nonexistent/mongod".into());
+            let err = start_with_options(opts().replica_set_members(8)).unwrap_err();
+            assert!(err.to_string().contains("up to 7 members"), "{err}");
+            let err = start_with_options(opts().sharded(1).auth(true)).unwrap_err();
+            assert!(matches!(err, Error::Sharding(_)), "{err}");
+            let err = start_with_options(opts().sharded(1)).unwrap_err();
+            assert!(err.to_string().contains("mongos"), "{err}");
         }
 
         #[test]
