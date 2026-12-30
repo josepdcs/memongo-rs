@@ -37,16 +37,31 @@ const MAX_CHECKSUM_SIZE: u64 = 4096;
 /// `timeout` (pass [`DEFAULT_DOWNLOAD_TIMEOUT`] if unsure) or if the server
 /// stops sending data for a minute.
 pub fn get_or_download_mongod(url: &str, cache_path: &Path, timeout: Duration) -> Result<PathBuf> {
-    let dir_path = cache_path.join(directory_name_for_url(url)?);
-    let mongod_path = dir_path.join("mongod");
+    Ok(get_or_download_binaries(url, cache_path, timeout, &["mongod"])?.join("mongod"))
+}
 
-    if mongod_path.exists() {
+/// Like [`get_or_download_mongod`], for several binaries of the same tarball
+/// (e.g. `mongod` and `mongos`). Returns the directory holding them.
+pub(crate) fn get_or_download_binaries(
+    url: &str,
+    cache_path: &Path,
+    timeout: Duration,
+    names: &[&str],
+) -> Result<PathBuf> {
+    let dir_path = cache_path.join(directory_name_for_url(url)?);
+    let missing = || -> Vec<&str> {
+        let absent = |name: &&str| !dir_path.join(name).exists();
+        names.iter().copied().filter(absent).collect()
+    };
+
+    if missing().is_empty() {
         debug!(
             target: TARGET,
-            "mongod from {url} exists in cache at {}",
-            mongod_path.display()
+            "{} from {url} exists in cache at {}",
+            names.join(" and "),
+            dir_path.display()
         );
-        return Ok(mongod_path);
+        return Ok(dir_path);
     }
 
     fs::create_dir_all(&dir_path).map_err(|e| {
@@ -60,19 +75,22 @@ pub fn get_or_download_mongod(url: &str, cache_path: &Path, timeout: Duration) -
         .map_err(|e| Error::Download(format!("error locking cache directory: {e}")))?;
 
     // Another process may have finished the download while we waited.
-    if mongod_path.exists() {
+    let wanted = missing();
+    if wanted.is_empty() {
         debug!(
             target: TARGET,
-            "mongod from {url} was downloaded concurrently to {}",
-            mongod_path.display()
+            "{} from {url} was downloaded concurrently to {}",
+            names.join(" and "),
+            dir_path.display()
         );
-        return Ok(mongod_path);
+        return Ok(dir_path);
     }
 
     info!(
         target: TARGET,
-        "mongod from {url} does not exist in cache, downloading to {}",
-        mongod_path.display()
+        "{} from {url} does not exist in cache, downloading to {}",
+        wanted.join(" and "),
+        dir_path.display()
     );
     let start = Instant::now();
     let deadline = start + timeout;
@@ -107,7 +125,7 @@ pub fn get_or_download_mongod(url: &str, cache_path: &Path, timeout: Duration) -
         deadline,
         timeout,
     });
-    let tmp = extract_mongod(GzDecoder::new(&mut hashing), &dir_path, url)?;
+    let binaries = extract_binaries(GzDecoder::new(&mut hashing), &dir_path, url, &wanted)?;
 
     if let Some(expected) = expected_sha256 {
         // Hash the rest of the tarball before trusting the binary.
@@ -122,18 +140,22 @@ pub fn get_or_download_mongod(url: &str, cache_path: &Path, timeout: Duration) -
         debug!(target: TARGET, "verified sha256 of {url}");
     }
 
-    debug!(target: TARGET, "Saving mongod to {}", mongod_path.display());
-    tmp.persist(&mongod_path)
-        .map_err(|e| Error::Download(format!("error saving mongod: {}", e.error)))?;
+    for (name, tmp) in binaries {
+        let path = dir_path.join(name);
+        debug!(target: TARGET, "Saving {name} to {}", path.display());
+        tmp.persist(&path)
+            .map_err(|e| Error::Download(format!("error saving {name}: {}", e.error)))?;
+    }
     drop(lock);
 
     info!(
         target: TARGET,
-        "finished downloading mongod to {} in {:?}",
-        mongod_path.display(),
+        "finished downloading {} to {} in {:?}",
+        wanted.join(" and "),
+        dir_path.display(),
         start.elapsed()
     );
-    Ok(mongod_path)
+    Ok(dir_path)
 }
 
 pub(crate) fn http_client() -> Result<reqwest::blocking::Client> {
@@ -240,32 +262,52 @@ impl<R: Read> Read for HashingReader<R> {
     }
 }
 
-/// Finds `bin/mongod` in a decompressed tar stream and writes it to an
-/// executable temp file in `dir_path`, to be persisted by the caller.
-pub(crate) fn extract_mongod(
+/// Finds `bin/<name>` in a decompressed tar stream for each of `names` and
+/// writes them to executable temp files in `dir_path`, to be persisted by the
+/// caller.
+fn extract_binaries<'a>(
     tar_stream: impl Read,
     dir_path: &Path,
     url: &str,
-) -> Result<NamedTempFile> {
+    names: &[&'a str],
+) -> Result<Vec<(&'a str, NamedTempFile)>> {
     let mut archive = tar::Archive::new(tar_stream);
     let entries = archive
         .entries()
         .map_err(|e| Error::Download(format!("error reading from tar: {e}")))?;
 
+    let mut found: Vec<(&str, NamedTempFile)> = Vec::new();
     for entry in entries {
         let mut entry =
             entry.map_err(|e| Error::Download(format!("error reading from tar: {e}")))?;
-        let is_mongod = entry.header().entry_type().is_file()
-            && entry.path().is_ok_and(|p| {
-                p.file_name() == Some("mongod".as_ref())
-                    && p.parent().and_then(Path::file_name) == Some("bin".as_ref())
-            });
-        if is_mongod {
-            return write_executable(dir_path, &mut entry);
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let name = entry.path().ok().and_then(|p| {
+            if p.parent().and_then(Path::file_name) != Some("bin".as_ref()) {
+                return None;
+            }
+            names
+                .iter()
+                .copied()
+                .filter(|&n| found.iter().all(|(f, _)| *f != n))
+                .find(|&n| p.file_name() == Some(n.as_ref()))
+        });
+        if let Some(name) = name {
+            found.push((name, write_executable(dir_path, &mut entry)?));
+            if found.len() == names.len() {
+                return Ok(found);
+            }
         }
     }
+    let missing: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|n| found.iter().all(|(f, _)| f != n))
+        .collect();
     Err(Error::Download(format!(
-        "did not find a mongod binary in the tar from {url}"
+        "did not find a {} binary in the tar from {url}",
+        missing.join(" or ")
     )))
 }
 
@@ -276,10 +318,10 @@ fn write_executable(dir: &Path, reader: &mut impl Read) -> Result<NamedTempFile>
     // A temp file in the destination directory is later renamed into place,
     // which is atomic and never crosses filesystems.
     let mut tmp = NamedTempFile::new_in(dir)
-        .map_err(|e| Error::Download(format!("error creating temp file for mongod: {e}")))?;
+        .map_err(|e| Error::Download(format!("error creating temp file: {e}")))?;
     io::copy(reader, &mut tmp).map_err(|e| {
         Error::Download(format!(
-            "error writing mongod binary at {}: {e}",
+            "error writing binary at {}: {e}",
             tmp.path().display()
         ))
     })?;
@@ -352,19 +394,29 @@ mod tests {
     }
 
     #[test]
-    fn extracts_mongod_from_tarball() {
+    fn extracts_the_requested_binaries_from_tarball() {
         let data = tgz(&[
             ("mongodb-x/README", b"hi"),
             ("mongodb-x/bin/mongod", b"binary"),
+            // Only the first of each counts.
+            ("mongodb-y/bin/mongod", b"again"),
+            ("mongodb-x/bin/mongos", b"router"),
         ]);
         let dir = tempfile::tempdir().unwrap();
-        let out = dir.path().join("mongod");
-        extract_mongod(GzDecoder::new(&data[..]), dir.path(), "u")
-            .unwrap()
-            .persist(&out)
-            .unwrap();
+        let binaries = extract_binaries(
+            GzDecoder::new(&data[..]),
+            dir.path(),
+            "u",
+            &["mongod", "mongos"],
+        )
+        .unwrap();
+        for (name, tmp) in binaries {
+            tmp.persist(dir.path().join(name)).unwrap();
+        }
 
+        let out = dir.path().join("mongod");
         assert_eq!(fs::read(&out).unwrap(), b"binary");
+        assert_eq!(fs::read(dir.path().join("mongos")).unwrap(), b"router");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -383,7 +435,7 @@ mod tests {
             ("mongodb-x/bin/mongod.sig", b"nope"),
         ]);
         let dir = tempfile::tempdir().unwrap();
-        assert!(extract_mongod(GzDecoder::new(&data[..]), dir.path(), "u").is_err());
+        assert!(extract_binaries(GzDecoder::new(&data[..]), dir.path(), "u", &["mongod"]).is_err());
     }
 
     #[test]

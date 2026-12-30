@@ -93,11 +93,13 @@ jobs:
           cargo run --example auth
           cargo run --example mirror
           cargo run --example shutdown
-      - name: Test fixtures and authentication against a real mongod
+          cargo run --example cluster
+      - name: Test fixtures, authentication and clusters against a real mongod
         run: |
           MEMONGO_MONGOD_BIN=$(find "$MEMONGO_CACHE_PATH" -type f -name mongod -path '*7_0_14*' | grep -m1 .)
           export MEMONGO_MONGOD_BIN
           cargo test --test fixtures
+          cargo test --test cluster
       - name: Run async example (tokio feature)
         run: cargo run --example async --features tokio
 
