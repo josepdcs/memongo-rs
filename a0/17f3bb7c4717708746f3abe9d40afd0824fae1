@@ -1,0 +1,45 @@
+.github/workflows/ci.yml
+  s_51dcd4b1809a34::t_8cffe3dfd05cd2 97
+CHANGELOG.md
+  s_51dcd4b1809a34::t_4ddbbcc6135f1b 9-32,201-202
+Cargo.lock
+  s_51dcd4b1809a34::t_594d7f01ab53c8 1143
+Cargo.toml
+  s_51dcd4b1809a34::t_d56ced4a6c7056 3
+README.md
+  s_51dcd4b1809a34::t_8912bbcd9ad738 16,27,71-72,92-93,99-103,145,150-171,232-236,242,308,335-356,372,383
+examples/cache.rs
+  s_51dcd4b1809a34::t_517a0133dbabd0 1-34
+src/error.rs
+  s_51dcd4b1809a34::t_5e7f86cddcc71b 38-42,100
+src/lib.rs
+  s_51dcd4b1809a34::t_b14d8a6a66f4e6 78
+src/mongobin/cache.rs
+  s_51dcd4b1809a34::t_4e0f681c57374d 1-321
+src/mongobin/get_or_download.rs
+  s_51dcd4b1809a34::t_1f45caecb4f692 12,41-42,46-47,53,60-61,69-70,79-80,93-94,166-167
+src/mongobin/mod.rs
+  s_51dcd4b1809a34::t_3a6d9d6012f5a3 6
+src/options.rs
+  s_51dcd4b1809a34::t_ff06a898175e0e 3,66-71,175,196,331-336,431,511-515,525,537-554,576,702-715
+src/server.rs
+  s_51dcd4b1809a34::t_eb5fdade21e0f2 3,21,77-78,258,260-273,304,375,395-396
+tests/cache.rs
+  s_51dcd4b1809a34::t_77bf8a71f70586 1-88
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "a017f3bb7c4717708746f3abe9d40afd0824fae1",
+  "prompts": {},
+  "sessions": {
+    "s_51dcd4b1809a34": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "ec802366-ad79-4dae-b7e4-06803b0155c2",
+        "model": "claude-sonnet-5.6"
+      },
+      "human_author": "Josep Damià Carbonell Seguí <josepdcs@ext.inditex.com>"
+    }
+  }
+}
