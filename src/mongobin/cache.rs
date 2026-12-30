@@ -154,7 +154,7 @@ pub(crate) fn mark_used(dir: &Path) {
 /// ever removed.
 fn entry(path: PathBuf) -> Option<Entry> {
     static NAME: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^[A-Za-z0-9_-]*?(?:[-_](\d+)_(\d+)_(\d+)_tgz)?_[0-9a-f]{10}$")
+        Regex::new(r"^[A-Za-z0-9_-]*?(?:[-_]([0-9]+)_([0-9]+)_([0-9]+)_tgz)?_[0-9a-f]{10}$")
             .expect("valid regex")
     });
     let name = NAME.captures(path.file_name()?.to_str()?)?;
@@ -166,7 +166,7 @@ fn entry(path: PathBuf) -> Option<Entry> {
         .map(|_| format!("{}.{}.{}", &name[1], &name[2], &name[3]));
     let binary = BINARIES
         .iter()
-        .find_map(|b| fs::metadata(path.join(b)).ok())?;
+        .find_map(|b| fs::metadata(path.join(b)).ok().filter(|m| m.is_file()))?;
     let last_used = fs::metadata(path.join(LAST_USED))
         .unwrap_or(binary)
         .modified()
@@ -215,14 +215,16 @@ fn lock_exclusively(dir: &Path) -> Result<Option<[File; 2]>> {
     Ok(lock(DOWNLOAD_LOCK)?.map(|download| [in_use, download]))
 }
 
-/// Removes everything in `dir` (including leftovers of interrupted downloads)
+/// Removes every file in `dir` (including leftovers of interrupted downloads)
 /// but the lock files: someone may be waiting on them.
 fn remove_files(dir: &Path) -> Result<()> {
     let fail = |e: io::Error| Error::Cache(format!("pruning {}: {e}", dir.display()));
     for file in fs::read_dir(dir).map_err(fail)? {
         let file = file.map_err(fail)?;
         let name = file.file_name();
-        if name != USE_LOCK && name != DOWNLOAD_LOCK {
+        // memongo creates no directories here: leave them alone.
+        let is_dir = file.file_type().map_err(fail)?.is_dir();
+        if !is_dir && name != USE_LOCK && name != DOWNLOAD_LOCK {
             fs::remove_file(file.path()).map_err(fail)?;
         }
     }
@@ -318,10 +320,30 @@ mod tests {
         let spaced = cache.path().join("backup copy_0123456789");
         fs::create_dir(&spaced).unwrap();
         fs::write(spaced.join("mongod"), "x").unwrap();
+        // Digits memongo would never write, and a `mongod` that is no file.
+        let digits = cache.path().join("backup-٨_٠_٤_tgz_0123456789");
+        fs::create_dir(&digits).unwrap();
+        fs::write(digits.join("mongod"), "x").unwrap();
+        let nested = cache.path().join("notes_0123456789");
+        fs::create_dir_all(nested.join("mongod")).unwrap();
+        fs::write(nested.join("keep"), "x").unwrap();
 
         let all = Keep::UsedWithin(Duration::ZERO);
         assert_eq!(prune(cache.path(), all).unwrap(), []);
-        assert!(target.join("mongod").exists() && spaced.join("mongod").exists());
+        for kept in [
+            target.join("mongod"),
+            spaced.join("mongod"),
+            digits.join("mongod"),
+            nested.join("keep"),
+        ] {
+            assert!(kept.exists(), "{}", kept.display());
+        }
+
+        // A stray directory in a real entry neither goes nor stops pruning.
+        let real = add(cache.path(), "7.0.14", 40);
+        fs::create_dir(real.join("stray")).unwrap();
+        assert_eq!(prune(cache.path(), all).unwrap().len(), 1);
+        assert!(!real.join("mongod").exists() && real.join("stray").exists());
     }
 
     #[test]
