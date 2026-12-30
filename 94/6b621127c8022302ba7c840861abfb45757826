@@ -1,0 +1,23 @@
+src/cluster.rs
+  s_51dcd4b1809a34::t_03a27ec39c5423 6,88,106-114,116,119-124,141-144,154,160-161,198,241-271
+src/mongobin/get_or_download.rs
+  s_51dcd4b1809a34::t_46e850bab8cee8 293,401-402
+src/server.rs
+  s_51dcd4b1809a34::t_a7349edcaa4305 289,860,947-950,952-955
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "946b621127c8022302ba7c840861abfb45757826",
+  "prompts": {},
+  "sessions": {
+    "s_51dcd4b1809a34": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "ec802366-ad79-4dae-b7e4-06803b0155c2",
+        "model": "claude-sonnet-5.6"
+      },
+      "human_author": "Josep Damià Carbonell Seguí <josepdcs@ext.inditex.com>"
+    }
+  }
+}
