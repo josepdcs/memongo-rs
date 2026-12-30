@@ -35,6 +35,11 @@ pub enum Error {
     #[error("download error: {0}")]
     Download(String),
 
+    /// Listing or pruning the [cache](crate::mongobin::cache) failed, or
+    /// `MEMONGO_CACHE_MAX_AGE_DAYS` is not a number of days.
+    #[error("cache error: {0}")]
+    Cache(String),
+
     /// `mongod` could not be started or exited during startup. The message
     /// includes mongod's last output lines.
     #[error("mongod startup failed: {0}")]
@@ -92,6 +97,7 @@ impl Error {
             Error::InvalidPortEnv(m) => Error::InvalidPortEnv(m.clone()),
             Error::FreePort(e) => Error::FreePort(io(e)),
             Error::Download(m) => Error::Download(m.clone()),
+            Error::Cache(m) => Error::Cache(m.clone()),
             Error::Startup(m) => Error::Startup(m.clone()),
             Error::StartupTimeout => Error::StartupTimeout,
             Error::Replica(m) => Error::Replica(m.clone()),

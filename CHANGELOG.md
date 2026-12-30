@@ -6,6 +6,30 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-30
+
+### Added
+
+- **Replica sets of several members**: `Options::replica_set_members` (up to
+  7) and `Options::election_timeout`
+  ([#13](https://github.com/josepdcs/memongo-rs/issues/13)).
+- **Sharded clusters**: `Options::sharded` starts a config server, shards and
+  `mongos`, and `Error::Sharding`
+  ([#13](https://github.com/josepdcs/memongo-rs/issues/13)).
+- `Server::pids`: the process ids of every process of a server.
+- **Cache management**: `mongobin::cache::list` and `prune`, automatic
+  pruning with `Options::prune_unused_after` or
+  `MEMONGO_CACHE_MAX_AGE_DAYS`, and `Error::Cache`. Binaries used by a running
+  server are never removed
+  ([#10](https://github.com/josepdcs/memongo-rs/issues/10)).
+- New examples: `cluster` and `cache`.
+
+### Changed
+
+- With several replica set members, `Server::uri` and the other URIs list all
+  of them, and `is_running` stays `true` while each replica set keeps a
+  majority. The default `startup_timeout` is 60 s with several processes.
+
 ## [0.5.0] - 2026-12-28
 
 ### Added
@@ -174,7 +198,8 @@ Initial release: a Rust port of
 - Configurable `download_timeout` (default 10 minutes) plus a 60 s inactivity
   limit; `startup_timeout` also bounds replica set initiation.
 
-[Unreleased]: https://github.com/josepdcs/memongo-rs/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/josepdcs/memongo-rs/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/josepdcs/memongo-rs/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/josepdcs/memongo-rs/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/josepdcs/memongo-rs/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/josepdcs/memongo-rs/compare/v0.2.0...v0.3.0
