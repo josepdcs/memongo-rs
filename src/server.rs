@@ -654,6 +654,7 @@ impl Nodes<'_> {
         );
         let procs = server.procs_mut();
         let keyfile = procs.keyfile.clone();
+        let in_use = procs.in_use.as_ref().and_then(|f| f.try_clone().ok());
         // Owned by the server from here on, so that errors clean it up.
         procs.nodes.push(node);
         let node = procs.nodes.last_mut().expect("just pushed");
@@ -668,7 +669,7 @@ impl Nodes<'_> {
         // left behind.
         let mut cleanup: Vec<&Path> = node.db_dir.iter().map(PathBuf::as_path).collect();
         cleanup.extend(keyfile.as_deref());
-        let (watcher, pipe) = monitor::run_monitor(child.id(), shutdown_timeout, &cleanup)?;
+        let (watcher, pipe) = monitor::run_monitor(child.id(), shutdown_timeout, &cleanup, in_use)?;
         node.watcher = Some(watcher);
         node.watcher_pipe = Some(pipe);
 

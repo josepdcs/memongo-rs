@@ -57,8 +57,11 @@ pub(crate) fn get_or_download_binaries(
         names.iter().copied().filter(absent).collect()
     };
 
-    // Locked before looking, so that what is found stays there.
-    let mut in_use = cache::hold(&dir_path);
+    // Locked before looking, so that what is found stays there. The directory
+    // has to exist first: without it there is nothing to lock, and another
+    // downloader could fill it meanwhile. Best effort, for read-only caches.
+    let created = fs::create_dir_all(&dir_path);
+    let in_use = cache::hold(&dir_path);
     if missing().is_empty() {
         debug!(
             target: TARGET,
@@ -70,13 +73,12 @@ pub(crate) fn get_or_download_binaries(
         return Ok((dir_path, in_use));
     }
 
-    fs::create_dir_all(&dir_path).map_err(|e| {
+    created.map_err(|e| {
         Error::Download(format!(
             "error creating directory {}: {e}",
             dir_path.display()
         ))
     })?;
-    in_use = in_use.or_else(|| cache::hold(&dir_path));
     let lock = File::create(dir_path.join(cache::DOWNLOAD_LOCK))
         .and_then(|f| f.lock().map(|_| f))
         .map_err(|e| Error::Download(format!("error locking cache directory: {e}")))?;

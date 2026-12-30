@@ -149,13 +149,18 @@ pub(crate) fn mark_used(dir: &Path) {
     }
 }
 
-/// The entry at `path`, if it is one: only directories named as memongo names
-/// them and holding a binary, so that nothing else is ever removed.
+/// The entry at `path`, if it is one: only directories (not links to them)
+/// named as memongo names them and holding a binary, so that nothing else is
+/// ever removed.
 fn entry(path: PathBuf) -> Option<Entry> {
     static NAME: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?:[-_](\d+)_(\d+)_(\d+)_tgz)?_[0-9a-f]{10}$").expect("valid regex")
+        Regex::new(r"^[A-Za-z0-9_-]*?(?:[-_](\d+)_(\d+)_(\d+)_tgz)?_[0-9a-f]{10}$")
+            .expect("valid regex")
     });
     let name = NAME.captures(path.file_name()?.to_str()?)?;
+    if !fs::symlink_metadata(&path).ok()?.is_dir() {
+        return None;
+    }
     let version = name
         .get(1)
         .map(|_| format!("{}.{}.{}", &name[1], &name[2], &name[3]));
@@ -301,6 +306,22 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, [USE_LOCK, DOWNLOAD_LOCK]);
+    }
+
+    #[test]
+    fn never_prunes_what_memongo_did_not_create() {
+        let cache = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let target = add(elsewhere.path(), "8.0.4", 40);
+        let link = cache.path().join(target.file_name().unwrap());
+        std::os::unix::fs::symlink(&target, link).unwrap();
+        let spaced = cache.path().join("backup copy_0123456789");
+        fs::create_dir(&spaced).unwrap();
+        fs::write(spaced.join("mongod"), "x").unwrap();
+
+        let all = Keep::UsedWithin(Duration::ZERO);
+        assert_eq!(prune(cache.path(), all).unwrap(), []);
+        assert!(target.join("mongod").exists() && spaced.join("mongod").exists());
     }
 
     #[test]

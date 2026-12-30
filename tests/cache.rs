@@ -48,6 +48,9 @@ fn serve_mongod() -> String {
 
 #[test]
 fn a_running_server_keeps_its_binary() {
+    if std::env::var_os("MEMONGO_MONGOD_BIN").is_some() {
+        return; // nothing would be downloaded
+    }
     let base = serve_mongod();
     let dir = tempfile::tempdir().unwrap();
     let start = |file: &str| {
