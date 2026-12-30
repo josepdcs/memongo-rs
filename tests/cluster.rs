@@ -106,6 +106,39 @@ fn a_three_member_replica_set_fails_over() {
         std::fs::write(fixtures.path().join("items.json"), "[{}]").unwrap();
         server.load_fixtures(&database, fixtures.path()).unwrap();
 
+        // Reconfigured members are listed apart (passive) or not at all
+        // (hidden): the primary must still be found.
+        let client = Client::with_uri_str(server.uri_with_credentials()).unwrap();
+        let admin = client.database("admin");
+        let mut config = admin
+            .run_command(doc! { "replSetGetConfig": 1 })
+            .run()
+            .unwrap()
+            .get_document("config")
+            .unwrap()
+            .clone();
+        let version = config.get_i32("version").unwrap();
+        config.insert("version", version + 1);
+        let current = primary(&client);
+        for hidden in [false, true] {
+            let members = config.get_array_mut("members").unwrap();
+            let secondary = members
+                .iter_mut()
+                .filter_map(Bson::as_document_mut)
+                .find(|m| m.get_str("host").unwrap() != current)
+                .unwrap();
+            secondary.insert("priority", 0);
+            secondary.insert("hidden", hidden);
+            admin
+                .run_command(doc! { "replSetReconfig": config.clone() })
+                .run()
+                .unwrap();
+            let database = memongo::random_database();
+            server.load_fixtures(&database, fixtures.path()).unwrap();
+            let version = config.get_i32("version").unwrap();
+            config.insert("version", version + 1);
+        }
+
         // A majority is enough to keep running.
         let kill = |pid: u32| {
             let status = std::process::Command::new("kill")

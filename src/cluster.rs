@@ -111,7 +111,7 @@ pub(crate) fn find_primary(
     live: &[u16],
     deadline: Instant,
 ) -> Option<u16> {
-    let hosts: Vec<Bson> = members.iter().map(|&p| Bson::String(host(p))).collect();
+    let ours: Vec<String> = members.iter().map(|&p| host(p)).collect();
     loop {
         for &port in live {
             let deadline = deadline.min(Instant::now() + MEMBER_TIMEOUT);
@@ -120,7 +120,7 @@ pub(crate) fn find_primary(
             // by now: it has to be a primary of this very set.
             if let Ok((State::Primary, hello)) = state
                 && hello.get_str("setName") == Ok(name)
-                && hello.get_array("hosts") == Ok(&hosts)
+                && lists_only(&hello, &ours, &host(port))
             {
                 return Some(port);
             }
@@ -130,6 +130,19 @@ pub(crate) fn find_primary(
         }
         thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// Whether the members `hello` lists, `me` among them, are some of `ours`.
+/// Not all of them need to be: reconfiguring the set can hide or remove
+/// members. A set using a single reused port would only list itself.
+fn lists_only(hello: &Document, ours: &[String], me: &str) -> bool {
+    let listed: Vec<&str> = ["hosts", "passives", "arbiters"]
+        .iter()
+        .filter_map(|key| hello.get_array(key).ok())
+        .flatten()
+        .filter_map(Bson::as_str)
+        .collect();
+    listed.len() > 1 && listed.contains(&me) && listed.iter().all(|&h| ours.iter().any(|o| o == h))
 }
 
 enum State {
@@ -240,28 +253,35 @@ mod tests {
 
     #[test]
     fn only_a_live_member_of_this_set_is_taken_as_primary() {
-        let server = |set: Option<&'static str>, hosts: Arc<Mutex<Vec<String>>>| {
-            fake_server(move |_| {
-                let mut reply = doc! { "ok": 1.0, "isWritablePrimary": true };
-                if let Some(set) = set {
-                    reply.insert("setName", set);
-                    reply.insert("hosts", hosts.lock().unwrap().clone());
-                }
-                Some(reply)
-            })
+        let server = || {
+            let reply = Arc::new(Mutex::new(doc! { "ok": 1.0, "isWritablePrimary": true }));
+            let shared = reply.clone();
+            let (port, received) = fake_server(move |_| Some(shared.lock().unwrap().clone()));
+            (port, reply, received)
         };
-        let ours = Arc::new(Mutex::new(Vec::new()));
-        let theirs = Arc::new(Mutex::new(vec!["localhost:1".to_string()]));
-        // Reused ports: a standalone, and a member of another set.
-        let (standalone, _) = server(None, ours.clone());
-        let (stranger, _) = server(Some("rs0"), theirs);
-        let (dead, contacted) = server(Some("rs0"), ours.clone());
-        let (primary, _) = server(Some("rs0"), ours.clone());
-        let members = [standalone, stranger, dead, primary];
-        *ours.lock().unwrap() = members.map(host).to_vec();
+        let set = |reply: &Mutex<Document>, hosts: &[u16], passives: &[u16]| {
+            let hosts: Vec<String> = hosts.iter().copied().map(host).collect();
+            let passives: Vec<String> = passives.iter().copied().map(host).collect();
+            let mut reply = reply.lock().unwrap();
+            reply.insert("setName", "rs0");
+            reply.insert("hosts", hosts);
+            reply.insert("passives", passives);
+        };
+        // Reused ports: a standalone, a set on its own and one with strangers.
+        let (standalone, _, _) = server();
+        let (alone, alone_reply, _) = server();
+        let (mixed, mixed_reply, _) = server();
+        let (dead, _, contacted) = server();
+        // One member is passive (priority 0) and one hidden (not listed).
+        let (primary, primary_reply, _) = server();
+        let hidden = 1;
+        let members = [standalone, alone, mixed, dead, primary, hidden];
+        set(&alone_reply, &[alone], &[]);
+        set(&mixed_reply, &[mixed, 2], &[]);
+        set(&primary_reply, &[primary, dead], &[standalone]);
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        let live = [standalone, stranger, primary];
+        let live = [standalone, alone, mixed, primary];
         assert_eq!(
             find_primary("rs0", &members, &live, deadline),
             Some(primary)
