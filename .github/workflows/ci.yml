@@ -94,6 +94,7 @@ jobs:
           cargo run --example mirror
           cargo run --example shutdown
           cargo run --example cluster
+          cargo run --example cache
       - name: Test fixtures, authentication and clusters against a real mongod
         run: |
           MEMONGO_MONGOD_BIN=$(find "$MEMONGO_CACHE_PATH" -type f -name mongod -path '*7_0_14*' | grep -m1 .)

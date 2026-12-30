@@ -1,3 +1,4 @@
+use std::fs::File;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -47,7 +48,15 @@ shift 2
 ///
 /// Dropping the pipe triggers the cleanup, so kill the watcher first when
 /// cleaning up normally.
-pub fn run_monitor(child: u32, grace: Duration, cleanup: &[&Path]) -> Result<(Child, ChildStdin)> {
+///
+/// `in_use`, a locked file, stays open (and so locked) in the watcher until it
+/// is done, even if this process exits first.
+pub fn run_monitor(
+    child: u32,
+    grace: Duration,
+    cleanup: &[&Path],
+    in_use: Option<File>,
+) -> Result<(Child, ChildStdin)> {
     // Capped so that the shell can compare it.
     let tenths = grace.as_millis().div_ceil(100).min(u32::MAX.into());
     let mut watcher = Command::new("/bin/sh")
@@ -58,7 +67,8 @@ pub fn run_monitor(child: u32, grace: Duration, cleanup: &[&Path]) -> Result<(Ch
         .arg(tenths.to_string())
         .args(cleanup)
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        // Nothing is written to it: the script only holds it.
+        .stdout(in_use.map_or_else(Stdio::null, Stdio::from))
         .stderr(Stdio::null())
         // Own process group: a Ctrl-C or a test runner timeout that signals
         // the test process group must not kill the watcher before cleanup.
@@ -94,7 +104,7 @@ mod tests {
                 .spawn()
                 .unwrap();
             assert!(wait_until(|| ready.exists()));
-            let (mut watcher, pipe) = run_monitor(child.id(), GRACE, &[]).unwrap();
+            let (mut watcher, pipe) = run_monitor(child.id(), GRACE, &[], None).unwrap();
 
             let start = Instant::now();
             drop(pipe);
@@ -129,7 +139,7 @@ mod tests {
         std::fs::write(&untouched, "u").unwrap();
 
         let mut child = Command::new("sleep").arg("30").spawn().unwrap();
-        let (mut watcher, pipe) = run_monitor(child.id(), GRACE, &[&data, &keyfile]).unwrap();
+        let (mut watcher, pipe) = run_monitor(child.id(), GRACE, &[&data, &keyfile], None).unwrap();
 
         // What happens when this process exits.
         drop(pipe);
@@ -147,7 +157,7 @@ mod tests {
         std::fs::create_dir(&data).unwrap();
         let mut child = Command::new("sleep").arg("30").spawn().unwrap();
         let grace = Duration::from_secs(60);
-        let (mut watcher, pipe) = run_monitor(child.id(), grace, &[&data]).unwrap();
+        let (mut watcher, pipe) = run_monitor(child.id(), grace, &[&data], None).unwrap();
 
         // `child` is only reaped after the watcher is done.
         drop(pipe);
@@ -160,7 +170,7 @@ mod tests {
     fn does_nothing_while_the_pipe_is_open() {
         let dir = tempfile::tempdir().unwrap();
         let mut child = Command::new("sleep").arg("30").spawn().unwrap();
-        let (mut watcher, _pipe) = run_monitor(child.id(), GRACE, &[dir.path()]).unwrap();
+        let (mut watcher, _pipe) = run_monitor(child.id(), GRACE, &[dir.path()], None).unwrap();
         std::thread::sleep(Duration::from_millis(500));
         assert!(child.try_wait().unwrap().is_none() && dir.path().exists());
         let _ = watcher.kill();
@@ -170,9 +180,36 @@ mod tests {
     }
 
     #[test]
+    fn keeps_the_lock_until_the_child_is_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let path = dir.path().join("lock");
+        let lock = File::create(&path).unwrap();
+        lock.lock_shared().unwrap();
+        let locked = || File::open(&path).unwrap().try_lock().is_err();
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                "trap '' TERM; echo > \"$0\"; while :; do sleep 0.05; done",
+            ])
+            .arg(&ready)
+            .spawn()
+            .unwrap();
+        assert!(wait_until(|| ready.exists()));
+        let (mut watcher, pipe) = run_monitor(child.id(), GRACE, &[], Some(lock)).unwrap();
+
+        // This process exits, and so closes its own handle.
+        drop(pipe);
+        assert!(locked());
+        assert!(wait_until(|| child.try_wait().unwrap().is_some()));
+        assert!(wait_until(|| watcher.try_wait().unwrap().is_some()));
+        assert!(!locked());
+    }
+
+    #[test]
     fn waits_without_helper_processes() {
         let mut child = Command::new("sleep").arg("30").spawn().unwrap();
-        let (mut watcher, _pipe) = run_monitor(child.id(), GRACE, &[]).unwrap();
+        let (mut watcher, _pipe) = run_monitor(child.id(), GRACE, &[], None).unwrap();
         std::thread::sleep(Duration::from_millis(300));
         // Killing the watcher must not orphan anything (e.g. a `cat`).
         let out = Command::new("pgrep")
@@ -196,7 +233,7 @@ mod tests {
             String::from_utf8(out.stdout).unwrap().trim().to_string()
         };
         let mut child = Command::new("sleep").arg("30").spawn().unwrap();
-        let (mut watcher, _pipe) = run_monitor(child.id(), GRACE, &[]).unwrap();
+        let (mut watcher, _pipe) = run_monitor(child.id(), GRACE, &[], None).unwrap();
         assert_eq!(pgid(watcher.id()), watcher.id().to_string());
         assert_ne!(pgid(watcher.id()), pgid(std::process::id()));
         let _ = watcher.kill();

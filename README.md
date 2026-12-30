@@ -13,7 +13,7 @@ This crate is a Rust port of [tryvium-travels/memongo](https://github.com/tryviu
 
 ## Why use it?
 
-- **Real MongoDB, not a mock.** Your tests exercise the actual server behaviour: queries, indexes, aggregations, transactions (with a replica set), authentication.
+- **Real MongoDB, not a mock.** Your tests exercise the actual server behaviour: queries, indexes, aggregations, transactions, authentication, and even failover and sharding.
 - **Zero setup.** The right `mongod` build for your OS/arch/distro is downloaded on first use, verified against MongoDB's SHA-256 checksum and reused afterwards. Parallel tests share a single download. Ask for an exact version (`"8.0.4"`) or just a series (`"8.0"`, `"latest"`).
 - **Isolated and clean.** Random free port, temporary data directory, automatic cleanup on drop — even if the test process is killed, a watcher process kills `mongod` and removes its data.
 - **Fast suites.** Share one server per test process with `memongo::shared` and give each test its own database.
@@ -24,7 +24,7 @@ This crate is a Rust port of [tryvium-travels/memongo](https://github.com/tryviu
 
 ```toml
 [dev-dependencies]
-memongo = "0.5"
+memongo = "0.6"
 mongodb = { version = "3", features = ["sync"] }
 ```
 
@@ -68,6 +68,8 @@ cargo run --example fixtures                 # load test data from JSON files
 cargo run --example auth                     # root user + extra mongod arguments
 cargo run --example mirror                   # download through a mirror
 cargo run --example shutdown                 # explicit graceful stop
+cargo run --example cluster                  # 3-member replica set + sharded cluster
+cargo run --example cache                    # list and prune cached binaries
 ```
 
 ## Usage
@@ -87,17 +89,18 @@ The returned `Server` exposes:
 
 | Method | Description |
 | --- | --- |
-| `port()` | The port mongod listens on. |
-| `uri()` | `mongodb://localhost:PORT` |
+| `port()` | The port clients connect to: mongod's, the first replica set member's or `mongos`'. |
+| `uri()` | `mongodb://localhost:PORT`; with several replica set members, all of them and `?replicaSet=rs0`. |
 | `uri_with_random_db()` | `mongodb://localhost:PORT/<random name>` — handy to isolate each test in its own database on a shared server. |
 | `credentials()` | `(username, password)` of the root user created with `Options::root_user`, if any. |
 | `uri_with_credentials()` | `uri()` with the root user's credentials and `authSource=admin` (same as `uri()` without one). |
 | `version()` | The exact MongoDB version running (e.g. `Some("8.0.40")` when `"8.0"` was requested). |
 | `load_fixtures(database, dir)` | Inserts the test data of a directory into `database` (see [Fixtures](#fixtures)). |
-| `replica_set()` | `Some("rs0")` when started with `Options::replica_set(true)`. |
-| `is_running()` | Whether mongod is still running (`false` after `stop()` or if it crashed). |
-| `pid()` | Process id of `mongod` (`None` once stopped). |
-| `stop()` | Stops mongod and removes its data now: `SIGTERM`, then `SIGKILL` after `shutdown_timeout`. Safe to call repeatedly; also done on drop, waiting 500 ms at most. |
+| `replica_set()` | `Some("rs0")` when started with `Options::replica_set(true)` (`None` if sharded). |
+| `is_running()` | Whether the server is still running: `false` after `stop()`, or if mongod or `mongos` exited or a replica set lost its majority. |
+| `pid()` | Process id of `mongod` (the first member's, or `mongos`'; `None` once stopped). |
+| `pids()` | Process ids of every process of the server. |
+| `stop()` | Stops the server and removes its data now: `SIGTERM`, then `SIGKILL` after `shutdown_timeout`. Safe to call repeatedly; also done on drop, waiting 500 ms at most. |
 
 ### Versions
 
@@ -139,10 +142,32 @@ fn a_test() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-- Callers with the same configuration (version, replica set, auth, root user, extra arguments, storage engine, port, binary source and cache, including the environment variables they default to) share a server; a different configuration gets its own. Timeouts are not part of it.
+- Callers with the same configuration (version, topology, auth, root user, extra arguments, storage engine, port, binary source, cache and fixtures, including the environment variables they default to) share a server; a different configuration gets its own. Timeouts are not part of it, except `election_timeout` with several members.
 - Concurrent callers wait for the first start and all get its result, error included; a later call retries. If mongod crashes, the next call starts a new one.
 - The server is never dropped: when the test process exits, a watcher process stops mongod (`SIGTERM`, then `SIGKILL` after the `shutdown_timeout` of the caller that started it) and removes its data.
 - With `cargo test`, the tests of each test binary share a server; with `cargo nextest`, every test runs in its own process and gets its own.
+
+### Replica sets and sharded clusters
+
+```rust
+use memongo::Options;
+
+// A single-node replica set, enough for transactions and change streams.
+let server = Options::new("8.0").replica_set(true).start()?;
+
+// Three members, for failover, read preferences and `w: 2` or more.
+let server = Options::new("8.0").replica_set_members(3).start()?;
+
+// A config server, two shards and a `mongos`, which `uri()` points at.
+let server = Options::new("8.0").sharded(2).start()?;
+```
+
+- Startup returns once there is a primary and every other member is a secondary. Up to 7 members.
+- Stepping down the primary (`replSetStepDown`) fails over to another member. `election_timeout` (default 2 s) sets how long members wait for a lost primary.
+- The server keeps running while every replica set has a majority of its members.
+- With `sharded`, each shard is a replica set of `replica_set_members` (one by default). `auth` needs `root_user`, and `extra_args` and `storage_engine` apply to the shards only.
+- `mongos` comes in the same tarball as `mongod`. With `mongod_bin`, it must be next to it.
+- Every process takes memory and startup time: the default `startup_timeout` is 60 s here.
 
 ### Fixtures
 
@@ -204,13 +229,17 @@ let server = Options::new("8.0.4")
 | `fixtures(dir)` | Load `<database>/<collection>.json` or `.bson` files on startup (see [Fixtures](#fixtures)). |
 | `mongod_bin(path)` | Use this local binary; nothing is downloaded. |
 | `cache_path(path)` | Where downloaded binaries are cached. |
-| `replica_set(bool)` | Run as a single-node replica set (`rs0`); startup waits until it is a writable primary. Needed for transactions and change streams. |
+| `replica_set(bool)` | Run as a replica set (`rs0`); startup waits until it has a primary. Needed for transactions and change streams. |
+| `replica_set_members(n)` | A replica set of `n` members, up to 7 (see [Replica sets and sharded clusters](#replica-sets-and-sharded-clusters)). |
+| `sharded(shards)` | A sharded cluster: config server, shards and `mongos`. |
+| `election_timeout(Duration)` | How long members wait for a lost primary before electing another. Default 2 s. |
+| `prune_unused_after(Duration)` | On startup, remove cached binaries unused for this long (see [Cache](#cache)). Off by default. |
 | `port(u16)` | Port to listen on; `0` picks a free one (retried if another process grabs it first). |
 | `auth(bool)` | Start with `--auth` (a keyfile is generated automatically when combined with a replica set). |
 | `root_user(username, password)` | Create a root user right after startup; implies `auth(true)`. |
 | `extra_args(args)` | Extra command-line arguments for mongod. Don't repeat the ones memongo manages (`--dbpath`, `--port`, `--storageEngine`, `--bind_ip`, `--replSet`, `--auth`, `--keyFile`). |
 | `storage_engine(name)` | Force a storage engine instead of choosing it from the version and `replica_set`. |
-| `startup_timeout(Duration)` | How long to wait for mongod to become ready: version detection, startup and replica set initiation (download time excluded). Default 10 s. |
+| `startup_timeout(Duration)` | How long to wait for mongod to become ready: version detection, startup and replica set initiation (download time excluded). Default 10 s, or 60 s with several members or shards. |
 | `download_timeout(Duration)` | Maximum time to download the mongod tarball; it also fails after 60 s without receiving data. Default 10 min. |
 | `shutdown_timeout(Duration)` | How long `stop()` waits after `SIGTERM` before `SIGKILL`; drop waits 500 ms at most. Default 5 s. |
 
@@ -276,7 +305,7 @@ The synchronous API works in async tests, but blocks the calling thread while mo
 
 ```toml
 [dev-dependencies]
-memongo = { version = "0.5", features = ["tokio"] }
+memongo = { version = "0.6", features = ["tokio"] }
 ```
 
 ```rust
@@ -303,6 +332,28 @@ let server = Options::default()
     .start()?;
 ```
 
+### Cache
+
+Downloaded binaries take 100–200 MB per version. `memongo::mongobin::cache` lists and prunes them:
+
+```rust
+use std::time::Duration;
+use memongo::mongobin::cache::{self, Keep};
+
+let dir = cache::default_path();
+for entry in cache::list(&dir)? {
+    println!("{:?}: {} bytes, last used {:?}", entry.version, entry.size, entry.last_used);
+}
+// Remove what has not been used in 30 days...
+cache::prune(&dir, Keep::UsedWithin(Duration::from_secs(30 * 24 * 60 * 60)))?;
+// ...or keep only the two newest versions.
+cache::prune(&dir, Keep::NewestVersions(2))?;
+```
+
+- Binaries being downloaded, or used by a running server of any process, are never removed. A binary run through `mongod_bin`, or obtained with `get_or_download_mongod`, is not protected.
+- To prune automatically when a server starts, set `Options::prune_unused_after` or `MEMONGO_CACHE_MAX_AGE_DAYS`.
+- Binaries cached by earlier memongo versions count as last used when downloaded.
+
 ### Download mirrors and proxies
 
 Where `fastdl.mongodb.org` is blocked, point memongo at a mirror (Artifactory, Nexus, ...). The platform is still auto-detected: its path (`/linux/mongodb-linux-...tgz`) is appended to the mirror's URL, and the `.sha256` checksum is looked up there too.
@@ -318,7 +369,7 @@ export MEMONGO_DOWNLOAD_MIRROR=https://repo.example.com/mongodb
 
 ### Error handling
 
-All fallible functions return `memongo::Result<T>` with `memongo::Error`, e.g. `MissingVersion`, `UnsupportedSystem`, `UnsupportedMongoVersion`, `Download`, `Startup`, `StartupTimeout`, `Replica`, `CreateUser`, `Fixture` and `Io`. `Startup` errors include mongod's last output lines. The enum is `#[non_exhaustive]`.
+All fallible functions return `memongo::Result<T>` with `memongo::Error`, e.g. `MissingVersion`, `UnsupportedSystem`, `UnsupportedMongoVersion`, `Download`, `Cache`, `Startup`, `StartupTimeout`, `Replica`, `Sharding`, `CreateUser`, `Fixture` and `Io`. `Startup` errors include mongod's last output lines. The enum is `#[non_exhaustive]`.
 
 ## Environment variables
 
@@ -329,6 +380,7 @@ All fallible functions return `memongo::Result<T>` with `memongo::Error`, e.g. `
 | `MEMONGO_DOWNLOAD_MIRROR` | Base URL replacing `https://fastdl.mongodb.org` (when `Options::download_mirror` is not set). |
 | `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` | Standard proxy settings, honoured by downloads. |
 | `MEMONGO_CACHE_PATH` | Cache directory for downloaded binaries. |
+| `MEMONGO_CACHE_MAX_AGE_DAYS` | Remove cached binaries unused for this many days when a server starts (when `Options::prune_unused_after` is not set). |
 | `MEMONGO_MONGOD_PORT` | Port to run on (when `Options::port` is `0`). |
 | `XDG_CACHE_HOME` | Fallback cache location (`$XDG_CACHE_HOME/memongo`); otherwise `~/.cache/memongo` (`~/Library/Caches/memongo` on macOS). The cache also holds the catalog indexes used to resolve partial versions. |
 

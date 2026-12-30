@@ -9,6 +9,7 @@ use regex::Regex;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
+use super::cache;
 use crate::error::{Error, Result};
 use crate::trace::TARGET;
 use tracing::{debug, info, warn};
@@ -37,23 +38,30 @@ const MAX_CHECKSUM_SIZE: u64 = 4096;
 /// `timeout` (pass [`DEFAULT_DOWNLOAD_TIMEOUT`] if unsure) or if the server
 /// stops sending data for a minute.
 pub fn get_or_download_mongod(url: &str, cache_path: &Path, timeout: Duration) -> Result<PathBuf> {
-    Ok(get_or_download_binaries(url, cache_path, timeout, &["mongod"])?.join("mongod"))
+    let (dir, _in_use) = get_or_download_binaries(url, cache_path, timeout, &["mongod"])?;
+    Ok(dir.join("mongod"))
 }
 
 /// Like [`get_or_download_mongod`], for several binaries of the same tarball
-/// (e.g. `mongod` and `mongos`). Returns the directory holding them.
+/// (e.g. `mongod` and `mongos`). Returns the directory holding them and, to
+/// run them safely from [`cache::prune`], a file to keep open meanwhile.
 pub(crate) fn get_or_download_binaries(
     url: &str,
     cache_path: &Path,
     timeout: Duration,
     names: &[&str],
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, Option<File>)> {
     let dir_path = cache_path.join(directory_name_for_url(url)?);
     let missing = || -> Vec<&str> {
         let absent = |name: &&str| !dir_path.join(name).exists();
         names.iter().copied().filter(absent).collect()
     };
 
+    // Locked before looking, so that what is found stays there. The directory
+    // has to exist first: without it there is nothing to lock, and another
+    // downloader could fill it meanwhile. Best effort, for read-only caches.
+    let created = fs::create_dir_all(&dir_path);
+    let in_use = cache::hold(&dir_path);
     if missing().is_empty() {
         debug!(
             target: TARGET,
@@ -61,16 +69,17 @@ pub(crate) fn get_or_download_binaries(
             names.join(" and "),
             dir_path.display()
         );
-        return Ok(dir_path);
+        cache::mark_used(&dir_path);
+        return Ok((dir_path, in_use));
     }
 
-    fs::create_dir_all(&dir_path).map_err(|e| {
+    created.map_err(|e| {
         Error::Download(format!(
             "error creating directory {}: {e}",
             dir_path.display()
         ))
     })?;
-    let lock = File::create(dir_path.join(".lock"))
+    let lock = File::create(dir_path.join(cache::DOWNLOAD_LOCK))
         .and_then(|f| f.lock().map(|_| f))
         .map_err(|e| Error::Download(format!("error locking cache directory: {e}")))?;
 
@@ -83,7 +92,8 @@ pub(crate) fn get_or_download_binaries(
             names.join(" and "),
             dir_path.display()
         );
-        return Ok(dir_path);
+        cache::mark_used(&dir_path);
+        return Ok((dir_path, in_use));
     }
 
     info!(
@@ -155,7 +165,8 @@ pub(crate) fn get_or_download_binaries(
         dir_path.display(),
         start.elapsed()
     );
-    Ok(dir_path)
+    cache::mark_used(&dir_path);
+    Ok((dir_path, in_use))
 }
 
 pub(crate) fn http_client() -> Result<reqwest::blocking::Client> {

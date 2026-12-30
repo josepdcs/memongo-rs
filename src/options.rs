@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::fs::File;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex, PoisonError};
@@ -61,6 +62,12 @@ pub struct Options {
     /// Cache for downloaded mongod binaries. Defaults to the system cache
     /// location (`MEMONGO_CACHE_PATH`, `$XDG_CACHE_HOME/memongo`, ...).
     pub cache_path: Option<PathBuf>,
+
+    /// If not zero, starting a server also removes the cached binaries unused
+    /// for this long, as [`mongobin::cache::prune`] does (also
+    /// `MEMONGO_CACHE_MAX_AGE_DAYS`, in days). Nothing is removed by default,
+    /// nor when a local binary is used.
+    pub prune_unused_after: Duration,
 
     /// Version of MongoDB to download if `download_url` and `mongod_bin` are
     /// not given: an exact release (`"8.0.4"`), a series (`"8.0"`, `"8"`) or
@@ -165,6 +172,7 @@ impl fmt::Debug for Options {
             shards,
             port,
             cache_path,
+            prune_unused_after,
             mongo_version,
             download_url,
             download_mirror,
@@ -185,6 +193,7 @@ impl fmt::Debug for Options {
             .field("shards", shards)
             .field("port", port)
             .field("cache_path", cache_path)
+            .field("prune_unused_after", prune_unused_after)
             .field("mongo_version", mongo_version)
             .field("download_url", download_url)
             .field("download_mirror", download_mirror)
@@ -319,6 +328,12 @@ impl Options {
         self
     }
 
+    /// Sets [`prune_unused_after`](Self::prune_unused_after).
+    pub fn prune_unused_after(mut self, age: Duration) -> Self {
+        self.prune_unused_after = age;
+        self
+    }
+
     /// Sets [`download_url`](Self::download_url).
     pub fn download_url(mut self, url: impl Into<String>) -> Self {
         self.download_url = Some(url.into());
@@ -413,6 +428,7 @@ impl Options {
             self.shutdown_timeout = DEFAULT_SHUTDOWN_TIMEOUT;
         }
         self.resolve(&env, Versions::Resolve)?;
+        self.resolve_pruning(&env)?;
         let auto_port = self.port == 0;
         if auto_port {
             self.port = get_free_port().map_err(Error::FreePort)?;
@@ -492,7 +508,11 @@ impl Options {
     }
 
     /// The mongod to run and, for a sharded cluster, the mongos next to it.
-    pub(crate) fn get_or_download_bin_paths(&self) -> Result<(PathBuf, Option<PathBuf>)> {
+    /// Cached ones come with a file keeping [`mongobin::cache::prune`] away
+    /// while open.
+    pub(crate) fn get_or_download_bin_paths(
+        &self,
+    ) -> Result<(PathBuf, Option<PathBuf>, Option<File>)> {
         let sharded = self.shards > 0;
         if let Some(mongod) = &self.mongod_bin {
             let mongos = sharded.then(|| mongod.with_file_name("mongos"));
@@ -502,7 +522,7 @@ impl Options {
                     mongos.display()
                 )));
             }
-            return Ok((mongod.clone(), mongos));
+            return Ok((mongod.clone(), mongos, None));
         }
         let cache = self.cache_path.as_deref().expect("filled by fill_defaults");
         let url = self
@@ -514,8 +534,24 @@ impl Options {
         } else {
             &["mongod"]
         };
-        let dir = mongobin::get_or_download_binaries(url, cache, self.download_timeout, names)?;
-        Ok((dir.join("mongod"), sharded.then(|| dir.join("mongos"))))
+        let (dir, in_use) =
+            mongobin::get_or_download_binaries(url, cache, self.download_timeout, names)?;
+        let mongos = sharded.then(|| dir.join("mongos"));
+        Ok((dir.join("mongod"), mongos, in_use))
+    }
+
+    /// Falls back to `MEMONGO_CACHE_MAX_AGE_DAYS` for
+    /// [`prune_unused_after`](Self::prune_unused_after).
+    fn resolve_pruning(&mut self, env: &dyn Fn(&str) -> Option<String>) -> Result<()> {
+        if self.prune_unused_after.is_zero()
+            && let Some(days) = env("MEMONGO_CACHE_MAX_AGE_DAYS")
+        {
+            let days: u64 = days.parse().map_err(|e| {
+                Error::Cache(format!("error parsing MEMONGO_CACHE_MAX_AGE_DAYS: {e}"))
+            })?;
+            self.prune_unused_after = Duration::from_secs(days.saturating_mul(24 * 60 * 60));
+        }
+        Ok(())
     }
 
     /// [`election_timeout`](Self::election_timeout) with its default applied.
@@ -537,7 +573,7 @@ impl Options {
     }
 }
 
-fn default_cache_path(env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
+pub(crate) fn default_cache_path(env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
     if let Some(p) = env("MEMONGO_CACHE_PATH") {
         return p.into();
     }
@@ -661,6 +697,20 @@ mod tests {
         }
         let mut o = Options::default().download_url("").cache_path("/tmp/cache");
         assert!(matches!(o.fill_defaults(), Err(Error::MissingVersion)));
+    }
+
+    #[test]
+    fn cache_max_age_comes_from_the_variable_unless_set() {
+        let resolve = |mut o: Options, days: &str| {
+            o.resolve_pruning(&|name| (name == "MEMONGO_CACHE_MAX_AGE_DAYS").then(|| days.into()))
+                .map(|()| o.prune_unused_after)
+        };
+        let day = Duration::from_secs(24 * 60 * 60);
+        assert_eq!(resolve(Options::default(), "30").unwrap(), day * 30);
+        let set = Options::default().prune_unused_after(day);
+        assert_eq!(resolve(set, "30").unwrap(), day);
+        let err = resolve(Options::default(), "a month").unwrap_err();
+        assert!(matches!(err, Error::Cache(_)), "{err}");
     }
 
     #[test]

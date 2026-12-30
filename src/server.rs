@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::fmt;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -18,6 +18,7 @@ use tracing::{Span, debug, info, info_span, warn};
 use crate::cluster::{MAX_MEMBERS, add_shards, find_primary, init_replica_set};
 use crate::error::{Error, Result};
 use crate::fixtures;
+use crate::mongobin::cache::{self, Keep};
 use crate::monitor;
 use crate::options::{Options, Redacted};
 use crate::random::random_database;
@@ -73,6 +74,8 @@ struct Processes {
     /// Config server, shards and mongos, in this order, if sharded.
     nodes: Vec<Node>,
     keyfile: Option<PathBuf>,
+    /// Keeps cached binaries from being pruned while they run.
+    in_use: Option<File>,
 }
 
 /// One mongod or mongos process.
@@ -252,8 +255,22 @@ pub(crate) fn start_blocking(mut opts: Options) -> Result<Server> {
     }
     info!(target: TARGET, "Starting MongoDB with options {opts:?}");
 
-    let (bin_path, mongos_path) = opts.get_or_download_bin_paths()?;
+    let (bin_path, mongos_path, in_use) = opts.get_or_download_bin_paths()?;
     debug!(target: TARGET, "Using binary {}", bin_path.display());
+    // After locking and marking what is about to be run, which is kept.
+    if !opts.prune_unused_after.is_zero()
+        && opts.mongod_bin.is_none()
+        && let Some(cache_path) = &opts.cache_path
+    {
+        match cache::prune(cache_path, Keep::UsedWithin(opts.prune_unused_after)) {
+            Ok(removed) => {
+                for entry in removed {
+                    info!(target: TARGET, "Pruned unused {}", entry.path.display());
+                }
+            }
+            Err(e) => warn!(target: TARGET, "{e}"),
+        }
+    }
 
     // Everything after acquiring the binary shares the startup budget:
     // version detection, every launch attempt and replica set setup.
@@ -284,6 +301,7 @@ pub(crate) fn start_blocking(mut opts: Options) -> Result<Server> {
         mongos_path.as_deref(),
         auto_port,
         deadline,
+        in_use,
     )?;
     if let Some(fixtures) = &fixtures {
         fixtures::load(server.primary()?, server.credentials(), fixtures)?;
@@ -354,6 +372,7 @@ fn launch(
     mongos_path: Option<&Path>,
     auto_port: bool,
     deadline: Instant,
+    in_use: Option<File>,
 ) -> Result<Server> {
     let members = opts.members();
     let election = opts.effective_election_timeout();
@@ -372,6 +391,8 @@ fn launch(
         version: crate::mongobin::catalog::is_exact(&opts.mongo_version)
             .then(|| opts.mongo_version.clone()),
     };
+
+    server.procs_mut().in_use = in_use;
 
     // A keyfile is required when auth and a replica set are combined; it also
     // authenticates the members of a sharded cluster to each other.
@@ -633,6 +654,7 @@ impl Nodes<'_> {
         );
         let procs = server.procs_mut();
         let keyfile = procs.keyfile.clone();
+        let in_use = procs.in_use.as_ref().and_then(|f| f.try_clone().ok());
         // Owned by the server from here on, so that errors clean it up.
         procs.nodes.push(node);
         let node = procs.nodes.last_mut().expect("just pushed");
@@ -647,7 +669,7 @@ impl Nodes<'_> {
         // left behind.
         let mut cleanup: Vec<&Path> = node.db_dir.iter().map(PathBuf::as_path).collect();
         cleanup.extend(keyfile.as_deref());
-        let (watcher, pipe) = monitor::run_monitor(child.id(), shutdown_timeout, &cleanup)?;
+        let (watcher, pipe) = monitor::run_monitor(child.id(), shutdown_timeout, &cleanup, in_use)?;
         node.watcher = Some(watcher);
         node.watcher_pipe = Some(pipe);
 

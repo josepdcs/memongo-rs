@@ -75,7 +75,7 @@
 )]
 //!
 //! ```toml
-//! memongo = { version = "0.5", features = ["tokio"] }
+//! memongo = { version = "0.6", features = ["tokio"] }
 //! ```
 //!
 //! Only Linux and macOS are supported.
