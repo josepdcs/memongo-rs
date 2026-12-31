@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 
 use bson::doc;
 use regex::Regex;
-use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process, waitid};
 use tracing::field::Empty;
 use tracing::{Span, debug, info, info_span, warn};
 
@@ -21,6 +20,7 @@ use crate::fixtures;
 use crate::mongobin::cache::{self, Keep};
 use crate::monitor;
 use crate::options::{Options, Redacted};
+use crate::process::{adopt, has_exited, terminate};
 use crate::random::random_database;
 use crate::trace::{MONGOD_TARGET, TARGET, with_dispatcher};
 use crate::wire::{CommandError, Connection};
@@ -662,6 +662,8 @@ impl Nodes<'_> {
             node.child.insert(child.map_err(|e| {
                 Error::Startup(format!("error running {}: {e}", bin_path.display()))
             })?);
+        adopt(child)
+            .map_err(|e| Error::Startup(format!("error tying mongod to this process: {e}")))?;
 
         // Install the watcher first, before running any other code (a
         // subscriber can block): it stops the process and removes its files
@@ -951,9 +953,9 @@ impl Server {
 
     /// Stops the mongo server and removes its data. Safe to call repeatedly.
     ///
-    /// Its processes get `SIGTERM` and are killed with `SIGKILL` if still
-    /// running after [`Options::shutdown_timeout`]. Dropping the server does
-    /// the same, but waits 500 ms at most.
+    /// Its processes are asked to shut down (with `SIGTERM` on Unix) and are
+    /// killed if still running after [`Options::shutdown_timeout`]. Dropping
+    /// the server does the same, but waits 500 ms at most.
     pub fn stop(&mut self) {
         self.shutdown(self.shutdown_timeout);
     }
@@ -1006,22 +1008,6 @@ impl Server {
 /// Sends SIGTERM to `child` unless it already exited. Neither this nor
 /// [`wait_exit`] reaps it: its PID stays reserved, so the watcher can remain
 /// armed in case this process dies meanwhile.
-fn terminate(child: &Child) {
-    if !has_exited(child) {
-        // If this fails, the grace period runs out and it is killed.
-        let _ = kill_process(Pid::from_child(child), Signal::TERM);
-    }
-}
-
-fn has_exited(child: &Child) -> bool {
-    let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
-    // An error means there is no such child left to wait for.
-    !matches!(
-        waitid(WaitId::Pid(Pid::from_child(child)), options),
-        Ok(None)
-    )
-}
-
 /// Waits until `deadline` for `child` to exit. Returns `false` if it is still
 /// running.
 fn wait_exit(child: &Child, deadline: Instant) -> bool {
@@ -1034,10 +1020,23 @@ fn wait_exit(child: &Child, deadline: Instant) -> bool {
     has_exited(child)
 }
 
+/// Removes `dir`, retrying on Windows, where files can stay busy for a moment
+/// after the process using them exits.
+fn remove_dir(dir: &Path) -> std::io::Result<()> {
+    let retries = if cfg!(windows) { 100 } else { 0 };
+    for _ in 0..retries {
+        if fs::remove_dir_all(dir).is_ok() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    fs::remove_dir_all(dir)
+}
+
 /// Stops the processes and their watchers. They are given `grace` to exit
-/// after SIGTERM before being killed (no SIGTERM if zero). Each watcher is
-/// stopped before its process is reaped: after that the PID may be reused, and
-/// the watcher must not be left able to signal it.
+/// after being asked to (`SIGTERM` on Unix) before being killed (not asked if
+/// zero). Each watcher is stopped before its process is reaped: after that the
+/// PID may be reused, and the watcher must not be left able to signal it.
 fn release(mut nodes: Vec<Node>, grace: Duration) {
     if !grace.is_zero() {
         // All at once, the mongos (the last one) first.
@@ -1047,7 +1046,7 @@ fn release(mut nodes: Vec<Node>, grace: Duration) {
         let deadline = Instant::now() + grace;
         for child in nodes.iter().filter_map(|n| n.child.as_ref()) {
             if !wait_exit(child, deadline) {
-                debug!(target: TARGET, "mongod still running {grace:?} after SIGTERM; killing it");
+                debug!(target: TARGET, "mongod still running after {grace:?}; killing it");
             }
         }
     }
@@ -1072,7 +1071,7 @@ fn release(mut nodes: Vec<Node>, grace: Duration) {
         // Closing the pipe would trigger the watcher, which is gone by now.
         drop(node.watcher_pipe);
         if let Some(dir) = node.db_dir
-            && let Err(e) = fs::remove_dir_all(dir)
+            && let Err(e) = remove_dir(&dir)
         {
             warn!(target: TARGET, "error removing data directory: {e}");
         }
@@ -1115,7 +1114,7 @@ impl StartupPatterns {
         let re = |s| Regex::new(s).expect("valid regex");
         StartupPatterns {
             ready: re(r"waiting for connections.*port\D*(\d+)"),
-            in_use: re("addr(ess)? already in use"),
+            in_use: re("addr(ess)? already in use|only one usage of each socket address"),
             already_running: re("mongod (instance )?already running"),
             permission_denied: re("mongod permission denied"),
             data_dir_not_found: re("data directory .*? not found"),
@@ -1286,6 +1285,7 @@ mod tests {
     #[cfg(unix)]
     mod with_fake_mongod {
         use super::super::*;
+        use rustix::process::Pid;
         use std::os::unix::fs::PermissionsExt;
         use std::time::Duration;
 

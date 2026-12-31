@@ -78,7 +78,7 @@
 //! memongo = { version = "0.6", features = ["tokio"] }
 //! ```
 //!
-//! Only Linux and macOS are supported.
+//! Linux, macOS and Windows (x86_64, MongoDB 4.4 or newer) are supported.
 #![warn(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
@@ -86,8 +86,10 @@ mod cluster;
 mod error;
 mod fixtures;
 pub mod mongobin;
+#[cfg_attr(windows, path = "monitor_windows.rs")]
 mod monitor;
 mod options;
+mod process;
 mod random;
 mod scram;
 mod server;

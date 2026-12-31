@@ -26,6 +26,7 @@ use std::time::{Duration, SystemTime};
 use regex::Regex;
 
 use crate::error::{Error, Result};
+use crate::process::exe;
 
 /// Held exclusively while downloading.
 pub(crate) const DOWNLOAD_LOCK: &str = ".lock";
@@ -114,12 +115,24 @@ pub fn prune(cache_path: &Path, keep: Keep) -> Result<Vec<Entry>> {
             continue;
         };
         // It may have been used, or pruned, before it was locked.
-        if let Some(current) = entry(candidate.path).filter(|e| stale(e)) {
-            remove_files(&current.path)?;
+        if let Some(current) = entry(candidate.path).filter(|e| stale(e))
+            && remove_files(&current.path)?
+        {
             removed.push(current);
         }
     }
     Ok(removed)
+}
+
+/// Opens a lock or marker file. Windows cannot lock, or set the times of,
+/// files opened only to append.
+fn open_marker(path: &Path) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
 }
 
 /// Keeps [`prune`] away from the binaries in `dir` until the file is dropped,
@@ -127,12 +140,7 @@ pub fn prune(cache_path: &Path, keep: Keep) -> Result<Vec<Entry>> {
 /// read-only cache without the lock file.
 pub(crate) fn hold(dir: &Path) -> Option<File> {
     let path = dir.join(USE_LOCK);
-    let file = File::options()
-        .append(true)
-        .create(true)
-        .open(&path)
-        .or_else(|_| File::open(&path))
-        .ok()?;
+    let file = open_marker(&path).or_else(|_| File::open(&path)).ok()?;
     file.lock_shared().ok()?;
     Some(file)
 }
@@ -140,11 +148,7 @@ pub(crate) fn hold(dir: &Path) -> Option<File> {
 /// Records that the binaries in `dir` are being used. Best effort: the cache
 /// may be read-only.
 pub(crate) fn mark_used(dir: &Path) {
-    let marker = File::options()
-        .append(true)
-        .create(true)
-        .open(dir.join(LAST_USED));
-    if let Ok(marker) = marker {
+    if let Ok(marker) = open_marker(&dir.join(LAST_USED)) {
         let _ = marker.set_modified(SystemTime::now());
     }
 }
@@ -154,7 +158,7 @@ pub(crate) fn mark_used(dir: &Path) {
 /// ever removed.
 fn entry(path: PathBuf) -> Option<Entry> {
     static NAME: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^[A-Za-z0-9_-]*?(?:[-_]([0-9]+)_([0-9]+)_([0-9]+)_tgz)?_[0-9a-f]{10}$")
+        Regex::new(r"^[A-Za-z0-9_-]*?(?:[-_]([0-9]+)_([0-9]+)_([0-9]+)_(?:tgz|zip))?_[0-9a-f]{10}$")
             .expect("valid regex")
     });
     let name = NAME.captures(path.file_name()?.to_str()?)?;
@@ -166,7 +170,7 @@ fn entry(path: PathBuf) -> Option<Entry> {
         .map(|_| format!("{}.{}.{}", &name[1], &name[2], &name[3]));
     let binary = BINARIES
         .iter()
-        .find_map(|b| fs::metadata(path.join(b)).ok().filter(|m| m.is_file()))?;
+        .find_map(|b| fs::metadata(path.join(exe(b))).ok().filter(|m| m.is_file()))?;
     let last_used = fs::metadata(path.join(LAST_USED))
         .unwrap_or(binary)
         .modified()
@@ -198,11 +202,7 @@ fn lock_exclusively(dir: &Path) -> Result<Option<[File; 2]>> {
     let lock = |name: &str| -> Result<Option<File>> {
         let path = dir.join(name);
         let fail = |e: io::Error| Error::Cache(format!("locking {}: {e}", path.display()));
-        let file = File::options()
-            .append(true)
-            .create(true)
-            .open(&path)
-            .map_err(fail)?;
+        let file = open_marker(&path).map_err(fail)?;
         match file.try_lock() {
             Ok(()) => Ok(Some(file)),
             Err(TryLockError::WouldBlock) => Ok(None),
@@ -216,9 +216,21 @@ fn lock_exclusively(dir: &Path) -> Result<Option<[File; 2]>> {
 }
 
 /// Removes every file in `dir` (including leftovers of interrupted downloads)
-/// but the lock files: someone may be waiting on them.
-fn remove_files(dir: &Path) -> Result<()> {
+/// but the lock files: someone may be waiting on them. Returns `false`,
+/// removing nothing, if Windows is running one of the binaries.
+fn remove_files(dir: &Path) -> Result<bool> {
     let fail = |e: io::Error| Error::Cache(format!("pruning {}: {e}", dir.display()));
+    // The binaries first: a running one cannot be removed on Windows.
+    for name in BINARIES {
+        match fs::remove_file(dir.join(exe(name))) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) if cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied => {
+                return Ok(false);
+            }
+            Err(e) => return Err(fail(e)),
+        }
+    }
     for file in fs::read_dir(dir).map_err(fail)? {
         let file = file.map_err(fail)?;
         let name = file.file_name();
@@ -228,7 +240,7 @@ fn remove_files(dir: &Path) -> Result<()> {
             fs::remove_file(file.path()).map_err(fail)?;
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -245,7 +257,7 @@ mod tests {
         );
         let dir = cache.join(name);
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("mongod"), "binary").unwrap();
+        fs::write(dir.join(exe("mongod")), "binary").unwrap();
         mark_used(&dir);
         File::options()
             .append(true)
@@ -277,7 +289,7 @@ mod tests {
         // A custom URL says no version; used before that was recorded.
         let custom = cache.path().join("m_tgz_abcdefabcd");
         fs::create_dir(&custom).unwrap();
-        fs::write(custom.join("mongod"), "x").unwrap();
+        fs::write(custom.join(exe("mongod")), "x").unwrap();
 
         let entries = list(cache.path()).unwrap();
         assert_eq!(versions(&entries), ["8.0.4", "7.0.14"]);
@@ -291,7 +303,7 @@ mod tests {
     fn prunes_by_age_or_version() {
         let cache = tempfile::tempdir().unwrap();
         let old = add(cache.path(), "8.0.4", 40);
-        fs::write(old.join("mongos"), "router").unwrap();
+        fs::write(old.join(exe("mongos")), "router").unwrap();
         fs::write(old.join(".tmpLeftover"), "partial").unwrap();
         add(cache.path(), "7.0.14", 1);
         add(cache.path(), "10.0.0", 40);
@@ -316,24 +328,28 @@ mod tests {
         let elsewhere = tempfile::tempdir().unwrap();
         let target = add(elsewhere.path(), "8.0.4", 40);
         let link = cache.path().join(target.file_name().unwrap());
+        // Links need privileges on Windows.
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&target, link).unwrap();
+        #[cfg(not(unix))]
+        let _ = link;
         let spaced = cache.path().join("backup copy_0123456789");
         fs::create_dir(&spaced).unwrap();
-        fs::write(spaced.join("mongod"), "x").unwrap();
+        fs::write(spaced.join(exe("mongod")), "x").unwrap();
         // Digits memongo would never write, and a `mongod` that is no file.
         let digits = cache.path().join("backup-٨_٠_٤_tgz_0123456789");
         fs::create_dir(&digits).unwrap();
-        fs::write(digits.join("mongod"), "x").unwrap();
+        fs::write(digits.join(exe("mongod")), "x").unwrap();
         let nested = cache.path().join("notes_0123456789");
-        fs::create_dir_all(nested.join("mongod")).unwrap();
+        fs::create_dir_all(nested.join(exe("mongod"))).unwrap();
         fs::write(nested.join("keep"), "x").unwrap();
 
         let all = Keep::UsedWithin(Duration::ZERO);
         assert_eq!(prune(cache.path(), all).unwrap(), []);
         for kept in [
-            target.join("mongod"),
-            spaced.join("mongod"),
-            digits.join("mongod"),
+            target.join(exe("mongod")),
+            spaced.join(exe("mongod")),
+            digits.join(exe("mongod")),
             nested.join("keep"),
         ] {
             assert!(kept.exists(), "{}", kept.display());
@@ -343,7 +359,7 @@ mod tests {
         let real = add(cache.path(), "7.0.14", 40);
         fs::create_dir(real.join("stray")).unwrap();
         assert_eq!(prune(cache.path(), all).unwrap().len(), 1);
-        assert!(!real.join("mongod").exists() && real.join("stray").exists());
+        assert!(!real.join(exe("mongod")).exists() && real.join("stray").exists());
     }
 
     #[test]
@@ -357,7 +373,7 @@ mod tests {
 
         let all = Keep::UsedWithin(Duration::ZERO);
         assert_eq!(prune(cache.path(), all).unwrap(), []);
-        assert!(used.join("mongod").exists() && downloading.join("mongod").exists());
+        assert!(used.join(exe("mongod")).exists() && downloading.join(exe("mongod")).exists());
         drop((users, download));
         assert_eq!(prune(cache.path(), all).unwrap().len(), 2);
     }

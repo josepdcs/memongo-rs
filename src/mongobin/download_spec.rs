@@ -55,7 +55,7 @@ impl Default for SystemInfo {
 pub struct DownloadSpec {
     /// MongoDB version, e.g. "7.0.14".
     pub version: String,
-    /// "osx" or "linux".
+    /// "osx", "linux" or "windows".
     pub platform: String,
     /// True if the "ssl" macOS build is needed (versions < 4.2).
     pub ssl_build_needed: bool,
@@ -70,7 +70,9 @@ impl DownloadSpec {
     /// Returns the download URL on the MongoDB website.
     pub fn download_url(&self) -> String {
         let mut name = String::from("mongodb-");
-        if self.platform == "linux" {
+        if self.platform == "windows" {
+            name += &format!("windows-{}-{}.zip", self.arch, self.version);
+        } else if self.platform == "linux" {
             name += &format!("linux-{}-", self.arch);
             if !self.os_name.is_empty() {
                 name += &format!("{}-", self.os_name);
@@ -97,6 +99,9 @@ pub fn make_download_spec(version: &str) -> Result<DownloadSpec> {
 pub fn make_download_spec_for(version: &str, sys: &SystemInfo) -> Result<DownloadSpec> {
     let parsed = parse_version(version)?;
     let platform = detect_platform(sys)?;
+    if platform == "windows" {
+        return windows_spec(version, parsed, sys);
+    }
 
     let ssl_build_needed = platform == "osx" && !version_gte(parsed, [4, 2, 0]);
 
@@ -145,10 +150,35 @@ fn parse_version(version: &str) -> Result<Version> {
     Ok([major, minor, patch])
 }
 
+/// MongoDB ships a single Windows build, for x86_64; older releases are named
+/// after the Windows version they need.
+fn windows_spec(version: &str, parsed: Version, sys: &SystemInfo) -> Result<DownloadSpec> {
+    if !matches!(sys.arch.as_str(), "x86_64" | "amd64") {
+        return Err(Error::UnsupportedSystem(format!(
+            "there are no MongoDB builds for Windows on {}",
+            sys.arch
+        )));
+    }
+    if !version_gte(parsed, [4, 4, 0]) {
+        return Err(Error::UnsupportedMongoVersion {
+            version: version.to_string(),
+            msg: "only MongoDB 4.4 and above are supported on Windows".into(),
+        });
+    }
+    Ok(DownloadSpec {
+        version: version.to_string(),
+        platform: "windows".into(),
+        ssl_build_needed: false,
+        arch: "x86_64".into(),
+        os_name: String::new(),
+    })
+}
+
 fn detect_platform(sys: &SystemInfo) -> Result<&'static str> {
     match sys.os.as_str() {
         "macos" | "darwin" => Ok("osx"),
         "linux" => Ok("linux"),
+        "windows" => Ok("windows"),
         other => Err(Error::UnsupportedSystem(format!(
             "your platform, {other}, is not supported"
         ))),
@@ -530,7 +560,13 @@ mod tests {
             url("linux", "x86_64", Some(UBUNTU2204), "3.1.9"),
             Err(Error::UnsupportedMongoVersion { .. })
         ));
-        assert!(url("windows", "x86_64", None, "6.0.4").is_err());
+        assert_eq!(
+            url("windows", "x86_64", None, "7.0.14").unwrap(),
+            "https://fastdl.mongodb.org/windows/mongodb-windows-x86_64-7.0.14.zip"
+        );
+        assert!(url("windows", "x86_64", None, "4.2.25").is_err());
+        assert!(url("windows", "aarch64", None, "7.0.14").is_err());
+        assert!(url("freebsd", "x86_64", None, "7.0.14").is_err());
         assert!(url("linux", "riscv64", Some(UBUNTU2204), "6.0.4").is_err());
         assert!(url("linux", "aarch64", Some(UBUNTU2204), "3.2.0").is_err());
     }
