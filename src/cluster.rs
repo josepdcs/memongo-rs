@@ -119,7 +119,7 @@ pub(crate) fn find_primary(
             // The port of a member that exited may be taken by another mongod
             // by now: it has to be a primary of this very set.
             if let Ok((State::Primary, hello)) = state
-                && hello.get_str("setName") == Ok(name)
+                && hello.get_str("setName").is_ok_and(|set| set == name)
                 && lists_only(&hello, &ours, &host(port))
             {
                 return Some(port);
@@ -164,9 +164,9 @@ fn member_state(member: &mut Connection) -> std::result::Result<(State, Document
         }) => (member.run("admin", doc! { "isMaster": 1 })?, "ismaster"),
         Err(e) => return Err(e),
     };
-    let state = if reply.get_bool(primary) == Ok(true) {
+    let state = if reply.get_bool(primary).is_ok_and(|yes| yes) {
         State::Primary
-    } else if reply.get_bool("secondary") == Ok(true) {
+    } else if reply.get_bool("secondary").is_ok_and(|yes| yes) {
         State::Secondary
     } else {
         State::Other

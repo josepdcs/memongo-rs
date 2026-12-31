@@ -128,7 +128,7 @@ fn read_collections(database: &str, dir: &Path) -> Result<Vec<Fixture>> {
         for (i, document) in documents.iter().enumerate() {
             let at = |message| error(&file, format!("document #{}: {message}", i + 1));
             // E.g. a NUL in a field name.
-            let size = bson::to_vec(document).map_err(|e| at(e.to_string()))?.len();
+            let size = document.to_vec().map_err(|e| at(e.to_string()))?.len();
             if size > MAX_DOCUMENT_BYTES {
                 return Err(at(format!("{size} bytes, over MongoDB's 16 MiB limit")));
             }
@@ -329,7 +329,7 @@ mod tests {
         );
         write(dir.path(), "shop/empty.json", b"[]");
         let dump = [doc! { "n": 1 }, doc! { "n": 2 }]
-            .map(|d| bson::to_vec(&d).unwrap())
+            .map(|d| d.to_vec().unwrap())
             .concat();
         write(dir.path(), "users/dumped.bson", &dump);
         write(
@@ -367,7 +367,7 @@ mod tests {
         let first = &fixtures[0].documents[0];
         assert_eq!(first.keys().collect::<Vec<_>>(), ["z", "a"]);
         assert_eq!(first.get_object_id("a").unwrap().to_hex(), oid);
-        assert_eq!(fixtures[0].documents[1].get_i64("n"), Ok(5));
+        assert_eq!(fixtures[0].documents[1].get_i64("n").unwrap(), 5);
     }
 
     #[test]
@@ -409,7 +409,7 @@ mod tests {
     #[test]
     fn reads_what_mongodump_writes() {
         let dir = tempfile::tempdir().unwrap();
-        let dump = bson::to_vec(&doc! { "n": 1 }).unwrap();
+        let dump = doc! { "n": 1 }.to_vec().unwrap();
         write(dir.path(), "oplog.bson", &dump);
         write(dir.path(), "db/a%2Fb.bson", &dump);
         write(

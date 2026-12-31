@@ -14,7 +14,7 @@ include = ["src/**/*.rs", "examples/**/*.rs", "examples/fixtures/**/*.json", "te
 
 [dependencies]
 base64 = "0.23.1"
-bson = "3.1.0"
+bson = { version = "3.1.0", features = ["serde", "serde_json-1"] }
 flate2 = "1.1.11"
 hex = "0.4.3"
 hmac = "0.13.0"

@@ -61,7 +61,7 @@ pub(crate) fn authenticate(
 }
 
 fn is_done(reply: &Document) -> bool {
-    reply.get_bool("done") == Ok(true)
+    reply.get_bool("done").is_ok_and(|done| done)
 }
 
 fn binary(message: String) -> Binary {
