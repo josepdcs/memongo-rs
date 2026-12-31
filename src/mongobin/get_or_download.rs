@@ -11,6 +11,7 @@ use tempfile::NamedTempFile;
 
 use super::cache;
 use crate::error::{Error, Result};
+use crate::process::exe;
 use crate::trace::TARGET;
 use tracing::{debug, info, warn};
 
@@ -38,8 +39,9 @@ const MAX_CHECKSUM_SIZE: u64 = 4096;
 /// `timeout` (pass [`DEFAULT_DOWNLOAD_TIMEOUT`] if unsure) or if the server
 /// stops sending data for a minute.
 pub fn get_or_download_mongod(url: &str, cache_path: &Path, timeout: Duration) -> Result<PathBuf> {
-    let (dir, _in_use) = get_or_download_binaries(url, cache_path, timeout, &["mongod"])?;
-    Ok(dir.join("mongod"))
+    let mongod = exe("mongod");
+    let (dir, _in_use) = get_or_download_binaries(url, cache_path, timeout, &[&mongod])?;
+    Ok(dir.join(mongod))
 }
 
 /// Like [`get_or_download_mongod`], for several binaries of the same tarball
@@ -128,27 +130,26 @@ pub(crate) fn get_or_download_binaries(
         )));
     }
 
-    // Stream straight from the response through gunzip and untar, hashing
-    // the compressed bytes on the way.
+    // Hash the compressed bytes on the way.
     let mut hashing = HashingReader::new(DeadlineReader {
         inner: resp,
         deadline,
         timeout,
     });
-    let binaries = extract_binaries(GzDecoder::new(&mut hashing), &dir_path, url, &wanted)?;
-
-    if let Some(expected) = expected_sha256 {
-        // Hash the rest of the tarball before trusting the binary.
-        io::copy(&mut hashing, &mut io::sink())
-            .map_err(|e| Error::Download(format!("error reading tarball from {url}: {e}")))?;
-        let actual = hex::encode(hashing.hasher.finalize());
-        if !actual.eq_ignore_ascii_case(&expected) {
-            return Err(Error::Download(format!(
-                "sha256 mismatch for {url}: expected {expected}, got {actual}"
-            )));
-        }
-        debug!(target: TARGET, "verified sha256 of {url}");
-    }
+    let binaries = if is_zip(url) {
+        // A zip is read from its end, so it has to be saved first.
+        let mut archive = tempfile::tempfile_in(&dir_path)
+            .map_err(|e| Error::Download(format!("error creating temp file: {e}")))?;
+        io::copy(&mut hashing, &mut archive)
+            .map_err(|e| Error::Download(format!("error saving archive from {url}: {e}")))?;
+        verify_sha256(hashing, expected_sha256, url)?;
+        extract_zip_binaries(archive, &dir_path, url, &wanted)?
+    } else {
+        // Stream straight from the response through gunzip and untar.
+        let binaries = extract_binaries(GzDecoder::new(&mut hashing), &dir_path, url, &wanted)?;
+        verify_sha256(hashing, expected_sha256, url)?;
+        binaries
+    };
 
     for (name, tmp) in binaries {
         let path = dir_path.join(name);
@@ -294,16 +295,10 @@ fn extract_binaries<'a>(
         if !entry.header().entry_type().is_file() {
             continue;
         }
-        let name = entry.path().ok().and_then(|p| {
-            if p.parent().and_then(Path::file_name) != Some("bin".as_ref()) {
-                return None;
-            }
-            names
-                .iter()
-                .copied()
-                .filter(|&n| found.iter().all(|(f, _)| *f != n))
-                .find(|&n| p.file_name() == Some(n.as_ref()))
-        });
+        let name = entry
+            .path()
+            .ok()
+            .and_then(|p| wanted_binary(&p, names, &found));
         if let Some(name) = name {
             found.push((name, write_executable(dir_path, &mut entry)?));
             if found.len() == names.len() {
@@ -311,13 +306,105 @@ fn extract_binaries<'a>(
             }
         }
     }
+    all_found(found, names, url)
+}
+
+/// Whether `url` names a zip archive (as Windows builds are) rather than a
+/// gzipped tarball.
+fn is_zip(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|u| u.path().ends_with(".zip"))
+}
+
+/// Checks what `hashing` reads against `expected`, if known.
+fn verify_sha256(
+    mut hashing: HashingReader<impl Read>,
+    expected: Option<String>,
+    url: &str,
+) -> Result<()> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    // Hash the rest of the archive before trusting the binary.
+    io::copy(&mut hashing, &mut io::sink())
+        .map_err(|e| Error::Download(format!("error reading archive from {url}: {e}")))?;
+    let actual = hex::encode(hashing.hasher.finalize());
+    if !actual.eq_ignore_ascii_case(&expected) {
+        return Err(Error::Download(format!(
+            "sha256 mismatch for {url}: expected {expected}, got {actual}"
+        )));
+    }
+    debug!(target: TARGET, "verified sha256 of {url}");
+    Ok(())
+}
+
+/// Like [`extract_binaries`], for a zip archive.
+#[cfg(windows)]
+fn extract_zip_binaries<'a>(
+    archive: File,
+    dir_path: &Path,
+    url: &str,
+    names: &[&'a str],
+) -> Result<Vec<(&'a str, NamedTempFile)>> {
+    let fail = |e: zip::result::ZipError| Error::Download(format!("error reading from zip: {e}"));
+    let mut archive = zip::ZipArchive::new(archive).map_err(fail)?;
+    let mut found: Vec<(&str, NamedTempFile)> = Vec::new();
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(fail)?;
+        let name = entry
+            .enclosed_name()
+            .filter(|_| entry.is_file())
+            .and_then(|p| wanted_binary(&p, names, &found));
+        if let Some(name) = name {
+            found.push((name, write_executable(dir_path, &mut entry)?));
+        }
+    }
+    all_found(found, names, url)
+}
+
+#[cfg(not(windows))]
+fn extract_zip_binaries<'a>(
+    _archive: File,
+    _dir_path: &Path,
+    url: &str,
+    _names: &[&'a str],
+) -> Result<Vec<(&'a str, NamedTempFile)>> {
+    Err(Error::Download(format!(
+        "{url} is a zip archive, which is only supported on Windows"
+    )))
+}
+
+/// Which of the `names` still not `found` the archive entry `path` is, if
+/// any: `bin/<name>`.
+fn wanted_binary<'a>(
+    path: &Path,
+    names: &[&'a str],
+    found: &[(&str, NamedTempFile)],
+) -> Option<&'a str> {
+    if path.parent().and_then(Path::file_name) != Some("bin".as_ref()) {
+        return None;
+    }
+    names
+        .iter()
+        .copied()
+        .filter(|&n| found.iter().all(|(f, _)| *f != n))
+        .find(|&n| path.file_name() == Some(n.as_ref()))
+}
+
+fn all_found<'a>(
+    found: Vec<(&'a str, NamedTempFile)>,
+    names: &[&'a str],
+    url: &str,
+) -> Result<Vec<(&'a str, NamedTempFile)>> {
     let missing: Vec<&str> = names
         .iter()
         .copied()
         .filter(|n| found.iter().all(|(f, _)| f != n))
         .collect();
+    if missing.is_empty() {
+        return Ok(found);
+    }
     Err(Error::Download(format!(
-        "did not find a {} binary in the tar from {url}",
+        "did not find a {} binary in the archive from {url}",
         missing.join(" or ")
     )))
 }
@@ -438,6 +525,37 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn extracts_the_requested_binaries_from_zip() {
+        let mut writer = zip::ZipWriter::new(tempfile::tempfile().unwrap());
+        for (name, data) in [
+            ("mongodb-x/bin/mongod.pdb", "symbols"),
+            ("mongodb-x/bin/mongod.exe", "binary"),
+            ("mongodb-x/bin/mongos.exe", "router"),
+        ] {
+            writer
+                .start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            io::Write::write_all(&mut writer, data.as_bytes()).unwrap();
+        }
+        let archive = writer.finish().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let names = ["mongod.exe", "mongos.exe"];
+        let found = extract_zip_binaries(archive, dir.path(), "u", &names).unwrap();
+        let contents: Vec<_> = found
+            .iter()
+            .map(|(name, tmp)| (*name, fs::read_to_string(tmp.path()).unwrap()))
+            .collect();
+        assert_eq!(
+            contents,
+            [
+                ("mongod.exe", "binary".to_string()),
+                ("mongos.exe", "router".to_string())
+            ]
+        );
+    }
+
     #[test]
     fn errors_when_mongod_missing() {
         let data = tgz(&[
@@ -555,9 +673,9 @@ mod tests {
         let url = "https://example.invalid/mongodb-linux-1.0.0.tgz";
         let dir = cache.path().join(directory_name_for_url(url).unwrap());
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("mongod"), b"x").unwrap();
+        fs::write(dir.join(exe("mongod")), b"x").unwrap();
 
         let p = get_or_download_mongod(url, cache.path(), DEFAULT_DOWNLOAD_TIMEOUT).unwrap();
-        assert_eq!(p, dir.join("mongod"));
+        assert_eq!(p, dir.join(exe("mongod")));
     }
 }

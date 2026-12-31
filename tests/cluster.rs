@@ -9,7 +9,9 @@ use memongo::{Options, Server};
 use mongodb::bson::{Bson, Document, doc};
 use mongodb::options::{Acknowledgment, WriteConcern};
 use mongodb::sync::Client;
+#[cfg(unix)]
 use rustix::io::Errno;
+#[cfg(unix)]
 use rustix::process::{Pid, test_kill_process};
 
 fn mongod() -> Option<PathBuf> {
@@ -33,11 +35,38 @@ fn primary(client: &Client) -> String {
 
 /// Whether every process in `pids` is gone and was reaped (`ESRCH`: a zombie
 /// can still be signalled).
+#[cfg(unix)]
 fn all_gone(pids: &[u32]) -> bool {
     pids.iter().all(|&pid| {
         let pid = Pid::from_raw(pid.try_into().unwrap()).unwrap();
         test_kill_process(pid) == Err(Errno::SRCH)
     })
+}
+
+/// Whether no process in `pids` is running.
+#[cfg(windows)]
+fn all_gone(pids: &[u32]) -> bool {
+    pids.iter().all(|pid| {
+        let out = std::process::Command::new("tasklist")
+            .args(["/NH", "/FI", &format!("PID eq {pid}")])
+            .output()
+            .unwrap();
+        !String::from_utf8_lossy(&out.stdout).contains(&format!(" {pid} "))
+    })
+}
+
+fn kill(pid: u32) {
+    let pid = pid.to_string();
+    #[cfg(unix)]
+    let (program, args) = ("kill", ["-9", &pid]);
+    #[cfg(windows)]
+    let (program, args) = ("taskkill", ["/F", "/PID", &pid]);
+    let status = std::process::Command::new(program)
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::thread::sleep(Duration::from_millis(500));
 }
 
 fn write_to_all(server: &Server, members: u32) {
@@ -140,14 +169,6 @@ fn a_three_member_replica_set_fails_over() {
         }
 
         // A majority is enough to keep running.
-        let kill = |pid: u32| {
-            let status = std::process::Command::new("kill")
-                .args(["-9", &pid.to_string()])
-                .status()
-                .unwrap();
-            assert!(status.success());
-            std::thread::sleep(Duration::from_millis(500));
-        };
         kill(pids[0]);
         assert!(server.is_running());
         assert_eq!(server.pids().len(), 2);
@@ -160,7 +181,8 @@ fn a_three_member_replica_set_fails_over() {
 
 #[test]
 fn a_sharded_cluster_distributes_a_collection() {
-    let Some(bin) = mongod().filter(|b| b.with_file_name("mongos").exists()) else {
+    let mongos = format!("mongos{}", std::env::consts::EXE_SUFFIX);
+    let Some(bin) = mongod().filter(|b| b.with_file_name(mongos).exists()) else {
         return;
     };
     for (auth, members) in [(false, 1), (true, 3)] {

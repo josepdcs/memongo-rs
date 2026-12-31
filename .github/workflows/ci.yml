@@ -15,8 +15,12 @@ env:
 
 jobs:
   lint:
-    name: Lint
-    runs-on: ubuntu-latest
+    name: Lint (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -24,6 +28,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
+        if: runner.os == 'Linux'
       - run: cargo clippy --all-targets
       - run: cargo clippy --all-targets --all-features
       - run: cargo doc --no-deps
@@ -49,7 +54,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest] # macos-latest, when issue in github get solved
+        os: [ubuntu-latest, windows-latest] # macos-latest, when issue in github get solved
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -69,8 +74,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest] # macos-latest, when issue in github get solved
+        os: [ubuntu-latest, windows-latest] # macos-latest, when issue in github get solved
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -82,7 +90,7 @@ jobs:
       - name: Run basic example (downloads a real mongod)
         run: cargo run --example basic
       - name: Verify mongod was cached
-        run: find "$MEMONGO_CACHE_PATH" -type f -name mongod | grep .
+        run: find "$MEMONGO_CACHE_PATH" -type f \( -name mongod -o -name mongod.exe \) | grep .
       - name: Run options example (replica set)
         run: cargo run --example options
       - name: Run shared example (one server for several tests)
@@ -95,12 +103,13 @@ jobs:
           cargo run --example shutdown
           cargo run --example cluster
           cargo run --example cache
-      - name: Test fixtures, authentication and clusters against a real mongod
+      - name: Test fixtures, authentication, clusters and cleanup against a real mongod
         run: |
-          MEMONGO_MONGOD_BIN=$(find "$MEMONGO_CACHE_PATH" -type f -name mongod -path '*7_0_14*' | grep -m1 .)
+          MEMONGO_MONGOD_BIN=$(find "$MEMONGO_CACHE_PATH" -type f \( -name mongod -o -name mongod.exe \) -path '*7_0_14*' | grep -m1 .)
           export MEMONGO_MONGOD_BIN
           cargo test --test fixtures
           cargo test --test cluster
+          cargo test --test orphans
       - name: Run async example (tokio feature)
         run: cargo run --example async --features tokio
 

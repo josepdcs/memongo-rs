@@ -1,5 +1,6 @@
-#[cfg(feature = "tokio")]
+#[cfg(all(unix, feature = "tokio"))]
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
 use std::time::Duration;
 
 use memongo::mongobin::{SystemInfo, make_download_spec_for};

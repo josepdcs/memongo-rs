@@ -560,10 +560,15 @@ mod tests {
             key_with(&env, &o.clone().cache_path("/cache/memongo"))
         );
         let home = [("HOME", "/home/u")];
-        let default_cache = if std::env::consts::OS == "macos" {
-            "/home/u/Library/Caches/memongo"
+        let default_cache = match std::env::consts::OS {
+            "macos" => "/home/u/Library/Caches/memongo",
+            "windows" => "/home/u/AppData/Local/memongo",
+            _ => "/home/u/.cache/memongo",
+        };
+        let home = if cfg!(windows) {
+            [("USERPROFILE", "/home/u")]
         } else {
-            "/home/u/.cache/memongo"
+            home
         };
         assert_eq!(
             key_with(&home, &o),
