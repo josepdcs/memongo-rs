@@ -1,0 +1,27 @@
+Cargo.lock
+  s_51dcd4b1809a34::t_7a84d1390a2243 170,172
+Cargo.toml
+  s_51dcd4b1809a34::t_2f5b3b2c1e2d00 17
+src/cluster.rs
+  s_51dcd4b1809a34::t_3fabad7d88de54 122,167,169
+src/fixtures.rs
+  s_51dcd4b1809a34::t_7d66e3e3969f69 131,332,370,412
+src/scram.rs
+  s_51dcd4b1809a34::t_785ecbbf0915ad 64
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "c1c470b136c2cff9ff1d0e21336d2525ea051310",
+  "prompts": {},
+  "sessions": {
+    "s_51dcd4b1809a34": {
+      "agent_id": {
+        "tool": "github-copilot-cli",
+        "id": "ec802366-ad79-4dae-b7e4-06803b0155c2",
+        "model": "claude-sonnet-5.6"
+      },
+      "human_author": "Josep Damià Carbonell Seguí <josepdcs@ext.inditex.com>"
+    }
+  }
+}
