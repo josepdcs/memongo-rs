@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use crate::error::{Error, Result};
 use crate::mongobin::{self, catalog};
+use crate::process::exe;
 
 /// Configuration options for a launched MongoDB binary.
 ///
@@ -515,7 +516,7 @@ impl Options {
     ) -> Result<(PathBuf, Option<PathBuf>, Option<File>)> {
         let sharded = self.shards > 0;
         if let Some(mongod) = &self.mongod_bin {
-            let mongos = sharded.then(|| mongod.with_file_name("mongos"));
+            let mongos = sharded.then(|| mongod.with_file_name(exe("mongos")));
             if let Some(mongos) = mongos.as_ref().filter(|m| !m.exists()) {
                 return Err(Error::Sharding(format!(
                     "a sharded cluster needs mongos next to mongod_bin, but {} does not exist",
@@ -529,15 +530,15 @@ impl Options {
             .download_url
             .as_deref()
             .expect("filled by fill_defaults");
-        let names: &[&str] = if sharded {
-            &["mongod", "mongos"]
-        } else {
-            &["mongod"]
-        };
+        let (mongod, mongos_name) = (exe("mongod"), exe("mongos"));
+        let mut names: Vec<&str> = vec![&mongod];
+        if sharded {
+            names.push(&mongos_name);
+        }
         let (dir, in_use) =
-            mongobin::get_or_download_binaries(url, cache, self.download_timeout, names)?;
-        let mongos = sharded.then(|| dir.join("mongos"));
-        Ok((dir.join("mongod"), mongos, in_use))
+            mongobin::get_or_download_binaries(url, cache, self.download_timeout, &names)?;
+        let mongos = sharded.then(|| dir.join(&mongos_name));
+        Ok((dir.join(&mongod), mongos, in_use))
     }
 
     /// Falls back to `MEMONGO_CACHE_MAX_AGE_DAYS` for
@@ -581,10 +582,16 @@ pub(crate) fn default_cache_path(env: &dyn Fn(&str) -> Option<String>) -> PathBu
         return PathBuf::from(x).join("memongo");
     }
     let home = PathBuf::from(env("HOME").unwrap_or_default());
-    if std::env::consts::OS == "macos" {
-        home.join("Library").join("Caches").join("memongo")
-    } else {
-        home.join(".cache").join("memongo")
+    match std::env::consts::OS {
+        "macos" => home.join("Library").join("Caches").join("memongo"),
+        "windows" => env("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let profile = PathBuf::from(env("USERPROFILE").unwrap_or_default());
+                profile.join("AppData").join("Local")
+            })
+            .join("memongo"),
+        _ => home.join(".cache").join("memongo"),
     }
 }
 

@@ -25,6 +25,7 @@ use serde::Deserialize;
 use super::get_or_download::{DeadlineReader, directory_name_for_url, http_client};
 use super::{DOWNLOAD_BASE_URL, mirrored};
 use crate::error::{Error, Result};
+use crate::process::exe;
 use crate::trace::TARGET;
 use tracing::{debug, info, warn};
 
@@ -134,7 +135,10 @@ impl Catalog {
                 .downloads
                 .into_iter()
                 .filter_map(|d| d.archive.map(|a| a.url))
-                .filter(|u| u.starts_with("https://fastdl.mongodb.org/") && u.ends_with(".tgz"))
+                .filter(|u| {
+                    u.starts_with("https://fastdl.mongodb.org/")
+                        && (u.ends_with(".tgz") || u.ends_with(".zip"))
+                })
                 .collect();
             catalog.insert(version, urls);
         }
@@ -343,7 +347,7 @@ fn newest_on_mirror(
 
 /// Whether the binary downloaded from `url` is in the cache.
 fn is_cached(cache_dir: &Path, url: &str) -> bool {
-    directory_name_for_url(url).is_ok_and(|dir| cache_dir.join(dir).join("mongod").exists())
+    directory_name_for_url(url).is_ok_and(|dir| cache_dir.join(dir).join(exe("mongod")).exists())
 }
 
 fn resolve_uncached(
@@ -409,7 +413,7 @@ fn newest_cached_binary(
     url_for: &dyn Fn(&str) -> Option<String>,
 ) -> Option<String> {
     static CACHED: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"[-_](\d+)_(\d+)_(\d+)_tgz_[0-9a-f]{10}$").expect("valid regex")
+        Regex::new(r"[-_](\d+)_(\d+)_(\d+)_(?:tgz|zip)_[0-9a-f]{10}$").expect("valid regex")
     });
     fs::read_dir(cache_dir)
         .ok()?
@@ -421,7 +425,8 @@ fn newest_cached_binary(
             // Only a binary that is exactly what would be downloaded here.
             let url = url_for(&format_version(v))?;
             let expected = directory_name_for_url(&url).ok()?;
-            (spec.matches(v) && name == expected && e.path().join("mongod").exists()).then_some(v)
+            (spec.matches(v) && name == expected && e.path().join(exe("mongod")).exists())
+                .then_some(v)
         })
         .max()
         .map(format_version)
@@ -522,7 +527,7 @@ fn save_index(path: &Path, catalog: &Catalog, etag: Option<&str>) -> std::io::Re
 }
 
 fn touch(path: &Path) {
-    if let Ok(f) = fs::File::options().append(true).open(path) {
+    if let Ok(f) = fs::File::options().write(true).open(path) {
         let _ = f.set_modified(SystemTime::now());
     }
 }
@@ -835,7 +840,7 @@ mod tests {
                 .path()
                 .join(directory_name_for_url(&h(v).unwrap()).unwrap());
             fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join("mongod"), "").unwrap();
+            fs::write(dir.join(exe("mongod")), "").unwrap();
         }
         let v = resolve_with("8", cache.path(), T, &[unreachable], &host, &no_probe);
         // 8.0.40 is cached for another host only.
@@ -971,7 +976,7 @@ mod tests {
             .path()
             .join(directory_name_for_url(&host("4.2.25").unwrap()).unwrap());
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("mongod"), "").unwrap();
+        fs::write(dir.join(exe("mongod")), "").unwrap();
 
         let v = resolve_with("4.2", cache.path(), T, &[current, full], &host, &no_probe);
         assert_eq!(v.unwrap(), "4.2.25");
@@ -998,7 +1003,7 @@ mod tests {
                 .path()
                 .join(directory_name_for_url(&url_for(cached).unwrap()).unwrap());
             fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join("mongod"), "").unwrap();
+            fs::write(dir.join(exe("mongod")), "").unwrap();
             resolve_for_mirror(
                 "8.0",
                 cache.path(),
