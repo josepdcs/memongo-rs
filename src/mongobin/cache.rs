@@ -215,21 +215,60 @@ fn lock_exclusively(dir: &Path) -> Result<Option<[File; 2]>> {
     Ok(lock(DOWNLOAD_LOCK)?.map(|download| [in_use, download]))
 }
 
+/// Opens the binary at `path` for writing, which Windows refuses while it is
+/// running, sharing only its deletion: it cannot be started until the file is
+/// dropped. `None` if it is in use.
+#[cfg(windows)]
+fn claim(path: &Path) -> io::Result<Option<File>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+    const FILE_SHARE_DELETE: u32 = 4;
+
+    let file = File::options()
+        .write(true)
+        .share_mode(FILE_SHARE_DELETE)
+        .open(path);
+    match file {
+        Ok(file) => Ok(Some(file)),
+        Err(e)
+            if e.kind() == io::ErrorKind::PermissionDenied
+                || e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Unix removes running binaries just fine.
+#[cfg(not(windows))]
+fn claim(_: &Path) -> io::Result<Option<()>> {
+    Ok(Some(()))
+}
+
 /// Removes every file in `dir` (including leftovers of interrupted downloads)
 /// but the lock files: someone may be waiting on them. Returns `false`,
 /// removing nothing, if Windows is running one of the binaries.
 fn remove_files(dir: &Path) -> Result<bool> {
     let fail = |e: io::Error| Error::Cache(format!("pruning {}: {e}", dir.display()));
-    // The binaries first: a running one cannot be removed on Windows.
+    // All the binaries must be removable before any goes, so claim them first.
+    let mut claimed = Vec::new();
     for name in BINARIES {
-        match fs::remove_file(dir.join(exe(name))) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) if cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied => {
-                return Ok(false);
-            }
+        let path = dir.join(exe(name));
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.is_dir() => continue,
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(fail(e)),
         }
+        let Some(claim) = claim(&path).map_err(fail)? else {
+            return Ok(false);
+        };
+        claimed.push((path, claim));
+    }
+    // Consumes the claims: Windows may keep a file listed until it is closed.
+    for (path, _claim) in claimed {
+        fs::remove_file(path).map_err(fail)?;
     }
     for file in fs::read_dir(dir).map_err(fail)? {
         let file = file.map_err(fail)?;
@@ -355,11 +394,39 @@ mod tests {
             assert!(kept.exists(), "{}", kept.display());
         }
 
-        // A stray directory in a real entry neither goes nor stops pruning.
+        // Stray directories in a real entry, even one named like a binary,
+        // neither go nor stop pruning.
         let real = add(cache.path(), "7.0.14", 40);
         fs::create_dir(real.join("stray")).unwrap();
+        fs::create_dir(real.join(exe("mongos"))).unwrap();
         assert_eq!(prune(cache.path(), all).unwrap().len(), 1);
         assert!(!real.join(exe("mongod")).exists() && real.join("stray").exists());
+        assert!(real.join(exe("mongos")).is_dir());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_running_binary_keeps_the_whole_entry() {
+        let cache = tempfile::tempdir().unwrap();
+        let dir = add(cache.path(), "8.0.4", 40);
+        // Any program that waits for input will do as a `mongos`.
+        fs::copy(
+            std::env::var_os("ComSpec").unwrap(),
+            dir.join(exe("mongos")),
+        )
+        .unwrap();
+        let mut router = std::process::Command::new(dir.join(exe("mongos")))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let all = Keep::UsedWithin(Duration::ZERO);
+        let removed = prune(cache.path(), all);
+        router.kill().unwrap();
+        router.wait().unwrap();
+        assert_eq!(removed.unwrap(), []);
+        assert!(dir.join(exe("mongod")).exists() && dir.join(exe("mongos")).exists());
     }
 
     #[test]
